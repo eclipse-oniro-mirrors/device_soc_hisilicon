@@ -231,19 +231,184 @@ void sdk_msg_thread(void);
 
 #include <blackbox.h>
 #include <blackbox_adapter.h>
-// #include "debug_print.h"
+#include "littlefs_adapt.h"
+#include "fcntl.h"
+#include "platform_core.h"
+#include "string.h"
 
-static void BBoxSelfCheck(const void *unused){
-    UNUSED(unused);
-    
-    PRINT("BBoxSelfCheck\n");
-    PRINT("%s\n",GetFaultLogPath());
+/*
+ * 串口调试 shell：验证崩溃日志落盘链路。
+ * 命令写死，不解析参数：
+ *   ? / help  打印命令说明
+ *   crash     写非法地址触发崩溃
+ *   log       完整读取 /kernel_fault.log，打印后删除
+ */
+#define BBOX_SHELL_LINE_MAX       32
+#define BBOX_SHELL_RX_BUF_SIZE    64
+#define BBOX_SHELL_POLL_MS        20
+#define BBOX_SHELL_STACK_SIZE     0x1000
+#define BBOX_SHELL_PRINT_CHUNK    128
 
-    /* TEMP crash test: 启动 5s 后写非法地址触发硬件异常，验证崩溃日志落盘链路。
-     * 验证完成后删除本段。1 tick = 10ms，500 tick = 5s。 */
-    (void)osDelay(500);
-    PRINT("bbox crash test: trigger store fault now\r\n");
+static volatile uint8_t g_bbox_rx_buf[BBOX_SHELL_RX_BUF_SIZE];
+static volatile uint32_t g_bbox_rx_head;
+static volatile uint32_t g_bbox_rx_tail;
+static char g_bbox_line[BBOX_SHELL_LINE_MAX];
+static uint32_t g_bbox_line_len;
+
+static void BBoxShellRxCallback(const void *buffer, uint16_t length, bool error)
+{
+    const uint8_t *data = (const uint8_t *)buffer;
+    uint16_t i;
+
+    if ((data == NULL) || error) {
+        return;
+    }
+    for (i = 0; i < length; i++) {
+        uint32_t next = (g_bbox_rx_head + 1) % BBOX_SHELL_RX_BUF_SIZE;
+        if (next != g_bbox_rx_tail) {
+            g_bbox_rx_buf[g_bbox_rx_head] = data[i];
+            g_bbox_rx_head = next;
+        }
+        /* 本地回显，方便确认输入 */
+        (void)uapi_uart_write(SW_DEBUG_UART_BUS, &data[i], 1, 0);
+    }
+}
+
+static void BBoxShellHelp(void)
+{
+    PRINT("\r\nbbox shell commands:\r\n"
+          "  ? | help : show this help\r\n"
+          "  crash    : trigger a store fault to verify crash log saving\r\n"
+          "  log      : dump crash log to uart, then delete it\r\n");
+}
+
+static void BBoxShellCrash(void)
+{
+    PRINT("bbox: trigger store fault now\r\n");
+    (void)osDelay(20); /* 200ms，等待串口输出完成 */
     *(volatile unsigned int *)(unsigned long)0x10 = 0x12345678;
+}
+
+static void BBoxShellDumpLog(void)
+{
+    const char *path = GetFaultLogPath();
+    char *buf = NULL;
+    unsigned int size = 0;
+    unsigned int total = 0;
+    unsigned int offset;
+    int fd;
+    int ret;
+
+    if ((path == NULL) || (fs_adapt_stat(path, &size) != 0) || (size == 0)) {
+        PRINT("bbox: no crash log found\r\n");
+    } else {
+        PRINT("bbox: crash log size %u bytes\r\n", size);
+        buf = (char *)malloc(size + 1);
+        if (buf == NULL) {
+            PRINT("bbox: malloc %u bytes failed\r\n", size);
+        } else {
+            fd = fs_adapt_open(path, O_RDONLY);
+            if (fd < 0) {
+                PRINT("bbox: open %s failed\r\n", path);
+            } else {
+                while (total < size) {
+                    ret = fs_adapt_read(fd, buf + total, size - total);
+                    if (ret <= 0) {
+                        break;
+                    }
+                    total += (unsigned int)ret;
+                }
+                (void)fs_adapt_close(fd);
+                buf[total] = '\0';
+
+                if (total == 0) {
+                    PRINT("bbox: read crash log failed\r\n");
+                } else {
+                    PRINT("===== crash log begin =====\r\n");
+                    for (offset = 0; offset < total; offset += BBOX_SHELL_PRINT_CHUNK) {
+                        unsigned int chunk = total - offset;
+                        if (chunk > BBOX_SHELL_PRINT_CHUNK) {
+                            chunk = BBOX_SHELL_PRINT_CHUNK;
+                        }
+                        (void)uapi_uart_write(SW_DEBUG_UART_BUS,
+                            (const uint8_t *)buf + offset, chunk, 0);
+                    }
+                    PRINT("\r\n===== crash log end =====\r\n");
+                }
+            }
+            free(buf);
+        }
+    }
+
+    /* 无论读取/打印是否成功都删除，避免后续流程卡住 */
+    if (fs_adapt_delete(path) == 0) {
+        PRINT("bbox: crash log deleted\r\n");
+    } else {
+        PRINT("bbox: crash log delete failed or not exist\r\n");
+    }
+}
+
+/*
+ * 命令匹配后立即执行并清空行缓冲。
+ * 串口助手可能不发回车，所以不依赖行结束符，输入完整命令即触发。
+ */
+static bool BBoxShellTryExec(void)
+{
+    if (g_bbox_line_len == 0) {
+        return false;
+    }
+    g_bbox_line[g_bbox_line_len] = '\0';
+
+    if ((strcmp(g_bbox_line, "?") == 0) || (strcmp(g_bbox_line, "help") == 0)) {
+        BBoxShellHelp();
+    } else if (strcmp(g_bbox_line, "crash") == 0) {
+        BBoxShellCrash();
+    } else if (strcmp(g_bbox_line, "log") == 0) {
+        BBoxShellDumpLog();
+    } else {
+        return false;
+    }
+
+    g_bbox_line_len = 0;
+    PRINT("bbox> ");
+    return true;
+}
+
+static void BBoxShellTask(const void *unused)
+{
+    UNUSED(unused);
+
+    (void)osDelay(100); /* 1s，等启动日志输出完 */
+    PRINT("\r\nbbox shell ready, type ? or help\r\nbbox> ");
+
+    while (1) {
+        while (g_bbox_rx_tail != g_bbox_rx_head) {
+            char c = (char)g_bbox_rx_buf[g_bbox_rx_tail];
+            g_bbox_rx_tail = (g_bbox_rx_tail + 1) % BBOX_SHELL_RX_BUF_SIZE;
+
+            if ((c == '\r') || (c == '\n')) {
+                (void)BBoxShellTryExec();
+                g_bbox_line_len = 0;
+                continue;
+            }
+            if (g_bbox_line_len < (BBOX_SHELL_LINE_MAX - 1)) {
+                g_bbox_line[g_bbox_line_len++] = c;
+            } else {
+                g_bbox_line_len = 0;
+                continue;
+            }
+            (void)BBoxShellTryExec();
+        }
+        (void)osDelay(BBOX_SHELL_POLL_MS);
+    }
+}
+
+static void BBoxShellInit(void)
+{
+    /* 覆盖 SDK 调试串口默认的回显回调，接收命令行输入 */
+    errcode_t ret = uapi_uart_register_rx_callback(SW_DEBUG_UART_BUS,
+        UART_RX_CONDITION_FULL_OR_SUFFICIENT_DATA_OR_IDLE, 1, BBoxShellRxCallback);
+    PRINT("bbox: shell uart rx register ret=0x%x\r\n", ret);
 }
 
 #ifndef CHIP_EDA
@@ -253,7 +418,7 @@ static const app_task_definition_t g_app_tasks[] = {
 #ifndef CHIP_EDA
     {"app", APP_STACK_SIZE, TASK_PRIORITY_APP, (osal_kthread_handler)app_main},
 #endif
-    {"demo", APP_STACK_SIZE, 1, (osal_kthread_handler)BBoxSelfCheck},
+    {"shell", BBOX_SHELL_STACK_SIZE, 1, (osal_kthread_handler)BBoxShellTask},
 };
 
 static void systick_cali_xclk_bottom_half(void);
@@ -692,6 +857,9 @@ LITE_OS_SEC_TEXT_INIT int main(void)
     fs_adapt_mount();
     PRINT("=========FS READY=========\r\n");
 #endif
+
+    /* AT 串口初始化后接管调试串口 RX，作为命令行输入 */
+    BBoxShellInit();
 
     main_initialise(NULL, 0);
 
