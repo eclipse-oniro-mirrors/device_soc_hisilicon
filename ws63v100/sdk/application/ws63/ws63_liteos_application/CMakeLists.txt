@@ -5,9 +5,13 @@
 set(COMPONENT_NAME "ws63_liteos_app")
 
 set(SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/main.c
+    #${CMAKE_CURRENT_SOURCE_DIR}/main.c
     ${CMAKE_CURRENT_SOURCE_DIR}/reset_vector.S
     ${CMAKE_CURRENT_SOURCE_DIR}/clock_init.c
+
+    ${CMAKE_CURRENT_SOURCE_DIR}/blackbox/main.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/blackbox/ws63_syserr.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/blackbox/blackbox_adapter_impl.c
 )
 
 set(PUBLIC_HEADER
@@ -15,6 +19,7 @@ set(PUBLIC_HEADER
 )
 
 set(PRIVATE_HEADER
+    ${CMAKE_CURRENT_SOURCE_DIR}/blackbox
 )
 
 set(PRIVATE_DEFINES

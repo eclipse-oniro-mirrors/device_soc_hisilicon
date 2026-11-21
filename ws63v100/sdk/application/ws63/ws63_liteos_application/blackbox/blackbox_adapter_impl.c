@@ -1,0 +1,454 @@
+/*
+ * Copyright (c) 2021 Huawei Device Co., Ltd.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Description: blackbox 平台适配层（ws63）。
+ *
+ *              以 hi3861v100 的 blackbox_adapter_impl.c 为骨架：日志仍按
+ *              fault / exc / reg / mem / task / track / call stack 七段输出，
+ *              键名、排版、顺序与 3861 保持一致；死机现场的读取、CRC 校验、
+ *              事件与复位原因映射由 ws63_syserr.c 完成，本文件只做框架适配
+ *              与格式化输出。
+ *
+ *              与 hi3861v100 的差异：
+ *              - ExcType 填真实异常类型（3861 填的是复位原因 rid）；
+ *              - track 段无数据源（3861 由闭源子系统提供），输出空段；
+ *              - call stack 段取 crash 分区里保存的 backtrace（3861 是扫崩溃
+ *                分区尾部栈内容再过滤代码地址）；
+ *              - 日志写入文件系统后调用 ws63_syserr_clr() 清芯片侧 crash 标志
+ *                （对应 3861 的 SetLogSavedFlag）。
+ */
+
+/*-----------includes---------*/
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "blackbox.h"
+#include "blackbox_adapter.h"
+#include "debug_print.h"
+#include "fcntl.h"
+#include "littlefs_adapt.h"
+#include "non_os_reboot.h"
+#include "securec.h"
+#include "ws63_syserr.h"
+
+/* ------------ local macroes -----------*/
+#define FAULT_LOG_PATH      "/kernel_fault.log"
+
+#define SYSERR_INFO_FLAG    "====fault info====\r\n"
+#define EXCP_INFO_FLAG      "====exc info====\r\n"
+#define REG_INFO_FLAG       "====reg info====\r\n"
+#define MEMORY_INFO_FLAG    "====mem info====\r\n"
+#define TASK_INFO_FLAG      "====task info====\r\n"
+#define TRACK_INFO_FLAG     "====track info====\r\n"
+#define CALL_STACK_START    "====call stack====\r\n"
+
+/*
+ * 段缓冲大小。逐段格式化后直接写文件，不在 RAM 里拼整篇日志，日志长度
+ * 只受 flash 限制；缓冲区用 static 是因为框架用 osThreadNew(..., NULL)
+ * 起的 SaveErrorLog 线程只有默认栈，512B 栈上缓冲会把该线程栈打穿。
+ */
+#define BBOX_SEG_BUF_SIZE   512
+
+/*
+ * 日志版本号。构建时可由 PRIVATE_DEFINES 注入 -DBBOX_LOG_VERSION=\"...\"；
+ * 未注入时回落到 SDK_VERSION（target_config.py 定义，形如 "1.10.101"）。
+ */
+#ifndef BBOX_LOG_VERSION
+#ifdef SDK_VERSION
+#define BBOX_LOG_VERSION    SDK_VERSION
+#else
+#define BBOX_LOG_VERSION    "ws63-liteos"
+#endif
+#endif
+
+/*
+ * 串口调试信息。blackbox.h 的 BBOX_PRINT_* 映射到 HILOG_DEBUG，会被 hiview
+ * 的日志级别过滤掉，ws63 上等同于静默；这里直接写调试串口。量产版本可在
+ * 编译选项里定义 BBOX_QUIET 把这些输出整体关掉。
+ */
+#ifdef BBOX_QUIET
+#define BBOX_DEBUG_INFO(format, ...) do {} while (0)
+#define BBOX_DEBUG_ERR(format, ...) do {} while (0)
+#else
+#define BBOX_DEBUG_INFO(format, ...) print_str("bbox: Info: " format, ##__VA_ARGS__)
+#define BBOX_DEBUG_ERR(format, ...) \
+    print_str("bbox: func: %s line: %d, Err: " format, __func__, __LINE__, ##__VA_ARGS__)
+#endif
+
+/* --------global variables----------*/
+/* ws63_syserr 解析出的死机现场 + 事件/复位原因映射结果 */
+static ws63_syserr_info_t g_syserr;
+
+/* 首段截断旧日志，其余段追加 */
+static bool g_log_append;
+/* 任一段写失败即置位，用于决定是否清芯片侧 crash 标志 */
+static bool g_seg_failed;
+
+/* ----function definitions---------*/
+static void SaveLogSegment(const char *filePath, const char *fmt, ...)
+{
+    static char buf[BBOX_SEG_BUF_SIZE];
+    va_list args;
+    int len;
+
+    if ((filePath == NULL) || (fmt == NULL)) {
+        BBOX_DEBUG_ERR("filePath: %p, fmt: %p!\n", filePath, fmt);
+        g_seg_failed = true;
+        return;
+    }
+
+    va_start(args, fmt);
+    len = vsnprintf_s(buf, sizeof(buf), sizeof(buf) - 1, fmt, args);
+    va_end(args);
+    if (len <= 0) {
+        BBOX_DEBUG_ERR("format log segment failed!\n");
+        g_seg_failed = true;
+        return;
+    }
+    if (FullWriteFile(filePath, buf, (unsigned int)len, g_log_append ? 1 : 0) != 0) {
+        g_seg_failed = true;
+        return;
+    }
+    g_log_append = true;
+}
+
+static void SaveSysInfo(const char *filePath, const struct ErrorInfo *errInfo)
+{
+    if ((filePath == NULL) || (errInfo == NULL)) {
+        BBOX_DEBUG_ERR("filePath: %p, errInfo: %p!\n", filePath, errInfo);
+        return;
+    }
+
+    SaveLogSegment(filePath, SYSERR_INFO_FLAG ERROR_INFO_HEADER_FORMAT "Ver:%s\r\n",
+        errInfo->event, errInfo->module, errInfo->errorDesc, BBOX_LOG_VERSION);
+}
+
+static void SaveExcpInfo(const char *filePath)
+{
+    if (filePath == NULL) {
+        BBOX_DEBUG_ERR("filePath: %p!\n", filePath);
+        return;
+    }
+
+    SaveLogSegment(filePath, EXCP_INFO_FLAG
+        "TaskName:%s\r\n"
+        "TaskID:%d\r\n"
+        "CurTaskID:%d\r\n"
+        "StackSize:0x%x\r\n"
+        "ExcType:0x%x\r\n",
+        g_syserr.task_name,
+        g_syserr.thrd_pid,
+        g_syserr.thrd_pid,               /* 单核，当前任务即故障任务 */
+        g_syserr.crash_task_stack_size,
+        g_syserr.type);
+}
+
+static void SaveRegInfo(const char *filePath)
+{
+    if (filePath == NULL) {
+        BBOX_DEBUG_ERR("filePath: %p!\n", filePath);
+        return;
+    }
+
+    SaveLogSegment(filePath, REG_INFO_FLAG
+        "mepc:0x%x\r\nmstatus:0x%x\r\nmtval:0x%x\r\n"
+        "mcause:0x%x\r\nccause:0x%x\r\n",
+        g_syserr.mepc, g_syserr.mstatus, g_syserr.mtval,
+        g_syserr.mcause, g_syserr.ccause);
+    SaveLogSegment(filePath, "ra:0x%x\r\nsp:0x%x\r\ngp:0x%x\r\ntp:0x%x\r\n",
+        g_syserr.ra, g_syserr.sp, g_syserr.gp, g_syserr.tp);
+    SaveLogSegment(filePath, "t0:0x%x\r\nt1:0x%x\r\nt2:0x%x\r\ns0:0x%x\r\n",
+        g_syserr.t[0], g_syserr.t[1], g_syserr.t[2], g_syserr.s[0]);
+    SaveLogSegment(filePath, "s1:0x%x\r\na0:0x%x\r\na1:0x%x\r\na2:0x%x\r\n",
+        g_syserr.s[1], g_syserr.a[0], g_syserr.a[1], g_syserr.a[2]);
+    SaveLogSegment(filePath, "a3:0x%x\r\na4:0x%x\r\na5:0x%x\r\na6:0x%x\r\n",
+        g_syserr.a[3], g_syserr.a[4], g_syserr.a[5], g_syserr.a[6]);
+    SaveLogSegment(filePath, "a7:0x%x\r\ns2:0x%x\r\ns3:0x%x\r\ns4:0x%x\r\n",
+        g_syserr.a[7], g_syserr.s[2], g_syserr.s[3], g_syserr.s[4]);
+    SaveLogSegment(filePath, "s5:0x%x\r\ns6:0x%x\r\ns7:0x%x\r\ns8:0x%x\r\n",
+        g_syserr.s[5], g_syserr.s[6], g_syserr.s[7], g_syserr.s[8]);
+    SaveLogSegment(filePath, "s9:0x%x\r\ns10:0x%x\r\ns11:0x%x\r\n",
+        g_syserr.s[9], g_syserr.s[10], g_syserr.s[11]);
+    SaveLogSegment(filePath, "t3:0x%x\r\nt4:0x%x\r\nt5:0x%x\r\nt6:0x%x\r\n",
+        g_syserr.t[3], g_syserr.t[4], g_syserr.t[5], g_syserr.t[6]);
+}
+
+/*
+ * mem 段键名与 3861 对齐。ws63_syserr_get 优先取死机时刻芯片侧快照，
+ * 取不到时回退重启后的 runtime 快照。FailCount/PeekSize 在 LiteOS-M
+ * 无统计源，填 0。
+ */
+static void SaveMemInfo(const char *filePath)
+{
+    if (filePath == NULL) {
+        BBOX_DEBUG_ERR("filePath: %p!\n", filePath);
+        return;
+    }
+
+    if (!g_syserr.mem_valid) {
+        SaveLogSegment(filePath, MEMORY_INFO_FLAG
+            "PoolAddr:0x0\r\nPoolSize:0x0\r\nFailCount:0x0\r\n"
+            "PeekSize:0x0\r\nUsedSize:0x0\r\n");
+        return;
+    }
+
+    SaveLogSegment(filePath, MEMORY_INFO_FLAG
+        "PoolAddr:0x%x\r\n"
+        "PoolSize:0x%x\r\n"
+        "FailCount:0x%x\r\n"
+        "PeekSize:0x%x\r\n"
+        "UsedSize:0x%x\r\n",
+        g_syserr.mem_pool_addr,
+        g_syserr.mem_total_used + g_syserr.mem_total_free,
+        0,                               /* FailCount: LiteOS-M 无分配失败计数 */
+        0,                               /* PeekSize: LiteOS-M 无历史峰值统计 */
+        g_syserr.mem_total_used);
+}
+
+/*
+ * task 段与 3861 对齐。Status/StackSize/栈范围取自 flash 上故障任务的
+ * LosTaskCB；StackPeak 换算为峰值已用量（栈大小 - 最小剩余空闲）。
+ * StackIndex/RealSP 是 3861 私有语义，ws63 无对应物，恒为 0。
+ */
+static void SaveTaskInfo(const char *filePath)
+{
+    uint32_t stk_size = g_syserr.crash_task_stack_size;
+    uint32_t stk_top = g_syserr.crash_task_top;
+    uint32_t stk_peak = 0;
+    uint32_t stk_overflow = 0;
+    uint32_t stk_lo = 0;
+    uint32_t stk_hi = 0;
+
+    if (filePath == NULL) {
+        BBOX_DEBUG_ERR("filePath: %p!\n", filePath);
+        return;
+    }
+
+    if (g_syserr.crash_task_found) {
+        if ((g_syserr.thrd_pid < g_syserr.waterline_cnt) &&
+            (g_syserr.waterline[g_syserr.thrd_pid] <= stk_size)) {
+            stk_peak = stk_size - g_syserr.waterline[g_syserr.thrd_pid];
+        }
+        if ((stk_top != 0) && (stk_size != 0)) {
+            stk_lo = stk_top;
+            stk_hi = stk_top + stk_size;
+            if ((g_syserr.sp < stk_lo) || (g_syserr.sp > stk_hi)) {
+                stk_overflow = 1;
+            }
+        }
+    }
+
+    SaveLogSegment(filePath, TASK_INFO_FLAG
+        "Status:0x%x\r\n"
+        "StackIndex:0x%x\r\n"
+        "StackPeak:0x%x\r\n"
+        "StackSize:0x%x\r\n",
+        g_syserr.crash_task_status,
+        0,                               /* StackIndex: 3861 私有语义 */
+        stk_peak,
+        stk_size);
+    SaveLogSegment(filePath, "SP:0x%x\r\n", g_syserr.sp);
+    SaveLogSegment(filePath, "Stack:0x%x to 0x%x\r\n", stk_lo, stk_hi);
+    SaveLogSegment(filePath, "RealSP:0x%x\r\n", 0);
+    SaveLogSegment(filePath, "StackOverflow:%d\r\n", stk_overflow);
+}
+
+/*
+ * 3861 的调度轨迹由闭源子系统提供，ws63 无数据源：段头与表头保留，
+ * ItemCnt 如实填 0。
+ */
+static void SaveTrackInfo(const char *filePath)
+{
+    if (filePath == NULL) {
+        BBOX_DEBUG_ERR("filePath: %p!\n", filePath);
+        return;
+    }
+
+    SaveLogSegment(filePath, TRACK_INFO_FLAG
+        "CurItem:0x0\r\n"
+        "ItemCnt:0\r\n"
+        "Index Type ID CurTime Data1 Data2\r\n");
+}
+
+/* call stack 段：直接输出 crash 分区里保存的 backtrace 地址。 */
+static void SaveCallBack(const char *filePath)
+{
+    uint32_t i;
+
+    if (filePath == NULL) {
+        BBOX_DEBUG_ERR("filePath: %p!\n", filePath);
+        return;
+    }
+
+    SaveLogSegment(filePath, CALL_STACK_START);
+    for (i = 0; i < g_syserr.backtrace_cnt; i++) {
+        SaveLogSegment(filePath, "#%d %x\r\n", i, g_syserr.backtrace_content[i]);
+    }
+}
+
+static void SaveFaultLog(const struct ErrorInfo *errInfo)
+{
+    if (errInfo == NULL) {
+        BBOX_DEBUG_ERR("errInfo: %p!\n", errInfo);
+        return;
+    }
+
+    /* 首段截断上一次的日志，后续段追加 */
+    g_log_append = false;
+    g_seg_failed = false;
+
+    SaveSysInfo(FAULT_LOG_PATH, errInfo);
+    SaveExcpInfo(FAULT_LOG_PATH);
+    SaveRegInfo(FAULT_LOG_PATH);
+    SaveMemInfo(FAULT_LOG_PATH);
+    SaveTaskInfo(FAULT_LOG_PATH);
+    SaveTrackInfo(FAULT_LOG_PATH);
+    SaveCallBack(FAULT_LOG_PATH);
+}
+
+int FullWriteFile(const char *filePath, const char *buf, unsigned int bufSize, int isAppend)
+{
+    int fd;
+    int flags;
+    unsigned int totalWrite = 0;
+
+    if ((filePath == NULL) || (buf == NULL) || (bufSize == 0)) {
+        BBOX_DEBUG_ERR("filePath: %p, buf: %p, bufSize: %u!\n", filePath, buf, bufSize);
+        return -1;
+    }
+
+    flags = O_RDWR | O_CREAT | ((isAppend != 0) ? O_APPEND : O_TRUNC);
+    fd = fs_adapt_open(filePath, flags);
+    if (fd < 0) {
+        BBOX_DEBUG_ERR("Create file [%s] failed, fd: %d!\n", filePath, fd);
+        return -1;
+    }
+
+    while (totalWrite < bufSize) {
+        int writeThisTime = fs_adapt_write(fd, buf + totalWrite, bufSize - totalWrite);
+        if (writeThisTime <= 0) {
+            BBOX_DEBUG_ERR("Failed to write file: %s, have %u/%u, got %d\n",
+                filePath, totalWrite, bufSize, writeThisTime);
+            (void)fs_adapt_close(fd);
+            return -1;
+        }
+        totalWrite += (unsigned int)writeThisTime;
+    }
+    (void)fs_adapt_sync(fd);
+    (void)fs_adapt_close(fd);
+
+    return 0;
+}
+
+char *GetFaultLogPath(void)
+{
+    static char path[] = FAULT_LOG_PATH;
+
+    return path;
+}
+
+void RebootSystem(void)
+{
+    BBOX_DEBUG_INFO("system rebooting...\r\n");
+    reboot_chip();
+}
+
+void SystemModuleDump(const char *logDir, struct ErrorInfo *info)
+{
+    int len;
+    char *buf;
+
+    (void)logDir;
+    if (info == NULL) {
+        BBOX_DEBUG_ERR("info: %p!\r\n", info);
+        return;
+    }
+
+    buf = malloc(ERROR_INFO_MAX_LEN);
+    if (buf == NULL) {
+        BBOX_DEBUG_ERR("malloc failed!\r\n");
+        return;
+    }
+    len = snprintf_s(buf, ERROR_INFO_MAX_LEN, ERROR_INFO_MAX_LEN - 1,
+        ERROR_INFO_HEADER ERROR_INFO_HEADER_FORMAT,
+        info->event, info->module, info->errorDesc);
+    if (len <= 0) {
+        BBOX_DEBUG_ERR("buf isn't enough or snprintf_s failed\r\n");
+        free(buf);
+        return;
+    }
+    (void)FullWriteFile(FAULT_LOG_PATH, buf, (unsigned int)len, 0);
+    free(buf);
+}
+
+void SystemModuleReset(struct ErrorInfo *info)
+{
+    (void)info;
+}
+
+int SystemModuleGetLastLogInfo(struct ErrorInfo *info)
+{
+    if (info == NULL) {
+        BBOX_DEBUG_ERR("info: %p!\r\n", info);
+        return -1;
+    }
+
+    if (ws63_syserr_get(&g_syserr) != 0) {
+        BBOX_DEBUG_ERR("No crash dump found!\r\n");
+        return -1;
+    }
+
+    (void)memset_s(info, sizeof(*info), 0, sizeof(*info));
+    if (strncpy_s(info->event, sizeof(info->event), g_syserr.event,
+        sizeof(info->event) - 1) != EOK) {
+        BBOX_DEBUG_ERR("strncpy_s event failed!\r\n");
+    }
+    if (strncpy_s(info->module, sizeof(info->module), MODULE_SYSTEM,
+        sizeof(info->module) - 1) != EOK) {
+        BBOX_DEBUG_ERR("strncpy_s module failed!\r\n");
+    }
+    if (strncpy_s(info->errorDesc, sizeof(info->errorDesc), g_syserr.error_desc,
+        sizeof(info->errorDesc) - 1) != EOK) {
+        BBOX_DEBUG_ERR("strncpy_s errorDesc failed!\r\n");
+    }
+
+    return 0;
+}
+
+int SystemModuleSaveLastLog(const char *logDir, struct ErrorInfo *info)
+{
+    (void)logDir;
+    if (info == NULL) {
+        BBOX_DEBUG_ERR("info: %p!\r\n", info);
+        return -1;
+    }
+
+    if ((!g_syserr.valid) && (ws63_syserr_get(&g_syserr) != 0)) {
+        BBOX_DEBUG_ERR("No crash dump found!\r\n");
+        return -1;
+    }
+
+    SaveFaultLog(info);
+    if (!g_log_append || g_seg_failed) {
+        /* 日志没写完整则保留芯片侧标志，下次启动重试 */
+        BBOX_DEBUG_ERR("fault log NOT saved completely, crash flag kept for retry\r\n");
+        return -1;
+    }
+
+    ws63_syserr_clr();
+    BBOX_DEBUG_INFO("fault log saved, crash flag cleared\r\n");
+    return 0;
+}
