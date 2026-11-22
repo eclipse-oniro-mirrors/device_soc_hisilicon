@@ -12,59 +12,32 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Description: ws63 syserr 整理层，对标 hi3861v100 的 hi_syserr 接口。
- *              从 crash 分区读取死机现场、校验有效标志、解析成结构化
- *              字段并完成事件/复位原因映射，供 blackbox 适配层以薄封装
- *              方式格式化输出。本模块是纯解析逻辑，不含日志格式化。
  */
 
-#ifndef WS63_SYSERR_H
-#define WS63_SYSERR_H
+#ifndef BBOX_WS63_SYSERR_H
+#define BBOX_WS63_SYSERR_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
-/*
- * Crash info flash layout, kept in sync with crashinfo_save() in
- * exception_riscv.c (this SDK version):
- *   |flag|group_cnt|group_size[]|task_name_len|task_name|
- *   |ExcInfo|ExcContext|STACK_SAVE_SIZE backtrace|
- *   |task_num|waterline|taskinfo|LosTaskCB array|
- * 注：该版本不写 version / data_len / CRC，也没有独立的 mem 快照块。
- */
 #define BBOX_CRASH_GROUP_CNT        10
 #define BBOX_CRASH_BACKTRACE_DEPTH  10
 #define BBOX_CRASH_STACK_SAVE_SIZE  (BBOX_CRASH_BACKTRACE_DEPTH * 8 + 4)
 #define BBOX_CRASH_TASK_NAME_MAX    32
 #define BBOX_CRASH_BACKTRACE_MAX    10
-#define BBOX_CRASH_WATERLINE_MAX    40   /* stack water line words kept */
-#define BBOX_CRASH_TASK_LIST_MAX    37   /* matches the kernel task CB slot count */
-#define BBOX_CRASH_MEM_WORDS        6    /* 死机时刻内存池快照：与芯片侧 CRASHINFO_MEM_STATUS_WORDS 对齐 */
+#define BBOX_CRASH_WATERLINE_MAX    40 /* stack water line words kept */
+#define BBOX_CRASH_TASK_LIST_MAX    37 /* matches task CB slot count */
+#define BBOX_CRASH_MEM_WORDS        6  /* crash-time mem snapshot words */
 #define BBOX_MEM_STATUS_SIZE        (BBOX_CRASH_MEM_WORDS * 4)
-/* crash 分区首字的有效标志，与芯片侧 g_crashinfo_flag（crashinfo_save 最后写入）一致 */
-#define BBOX_CRASH_FLAG             0xDEADBEEFU
-
-/*
- * LosTaskCB layout, read out of the DWARF of the built image
- * (tagTaskCB, DW_AT_byte_size 108, member locations 4/12/16/20). Written as
- * literals because user mode must not pull in kernel headers, and validated
- * against the flash copy at parse time (slot i must carry taskId i) before any
- * field is trusted.
- */
+#define BBOX_CRASH_FLAG             0xDEADBEEFU /* g_crashinfo_flag set by crashinfo_save */
 #define BBOX_TASK_CB_SIZE           108
 #define BBOX_TASK_CB_OFF_STATUS     4
 #define BBOX_TASK_CB_OFF_STACK_SIZE 12
 #define BBOX_TASK_CB_OFF_TOP        16
 #define BBOX_TASK_CB_OFF_TASK_ID    20
-
-/*
- * mcause based event mapping, aligned with hi3861v100 GetEvent()/GetErrorDesc()
- * (eid based). RISC-V mcause: bit31 set = interrupt, low bits = code.
- * Codes follow IRQ_ID_* in middleware/chips/ws63/exception/exception.h.
- */
-#define BBOX_MCAUSE_IRQ_FLAG    0x80000000U
-#define BBOX_MCAUSE_CODE_MASK   0x7FFFFFFFU
-#define BBOX_MCAUSE_NMI_CODE    0xCU /* IRQ_ID_NMI_INTERRUPT = 0x8000000C */
+#define BBOX_MCAUSE_IRQ_FLAG        0x80000000U
+#define BBOX_MCAUSE_CODE_MASK       0x7FFFFFFFU
+#define BBOX_MCAUSE_NMI_CODE        0xCU /* IRQ_ID_NMI_INTERRUPT = 0x8000000C */
 
 /*
  * Mirror of ExcInfo defined in the kernel arch header. Only the flash layout
@@ -145,8 +118,8 @@ typedef struct {
 } bbox_mem_pool_status_t;
 
 /*
- * syserr 整理层输出结构：死机现场 + 事件/复位原因映射结果。
- * 字段名与适配层历史实现保持一致，便于格式化逻辑迁移。
+ * Syserr output: crash context plus event/reset-cause mapping.
+ * Field names follow the legacy adapter to ease formatter reuse.
  */
 typedef struct {
     bool valid;
@@ -188,7 +161,7 @@ typedef struct {
     uint32_t task_cb_bytes;
     uint32_t group_cnt;
     uint32_t group_size[BBOX_CRASH_GROUP_CNT];
-    /* 死机时刻内存池快照（group_size[8]），来自芯片侧 crashinfo_save */
+    /* Crash-time mem pool snapshot (see group_size[8]), from crashinfo_save. */
     uint32_t mem_status_size;
     uint32_t mem_total_used;
     uint32_t mem_total_free;
@@ -198,28 +171,29 @@ typedef struct {
     uint32_t mem_usage_waterline;
     bool mem_valid;
     /*
-     * 事件/复位原因映射产出（ws63_syserr_get 填充）。
-     * mem_pool_addr 供格式化层输出 PoolAddr；mem_is_crash_time 区分
-     * 死机时刻快照与重启后 runtime 兜底快照。
+     * Event/reset-cause mapping results, filled by syserr_get().
+     * mem_pool_addr feeds the formatter's PoolAddr output;
+     * mem_is_crash_time tells crash-time snapshot from runtime fallback.
      */
     uint32_t mem_pool_addr;
     bool mem_is_crash_time;
     uint32_t reboot_cause;
-    const char *event;
-    const char *error_desc;
-    const char *reboot_cause_name;
-} ws63_syserr_info_t;
+    const char* event;
+    const char* error_desc;
+    const char* reboot_cause_name;
+} syserr_info_t;
 
 /*
- * 读取 crash 分区：校验 magic + CRC16，解析现场，完成事件/复位原因映射。
- * 成功返回 0 并填充 info；无有效现场或校验失败返回 -1。
+ * Read the crash partition: verify magic + CRC16, parse the context,
+ * and map event/reset causes. Returns 0 with info filled, or -1 when
+ * there is no valid record or verification fails.
  */
-int32_t ws63_syserr_get(ws63_syserr_info_t *info);
+int32_t syserr_get(syserr_info_t* info);
 
-/* 清除芯片侧 crash 标志（日志完整落盘后调用）。 */
-void ws63_syserr_clr(void);
+/* Clear the chip-side crash flag (after the log is fully saved). */
+void syserr_clr(void);
 
-/* 异常相位可读名，与 hi3861v100 输出一致。 */
-const char *ws63_syserr_phase_name(uint16_t phase);
+/* Readable exception phase name, matching hi3861v100 output. */
+const char* syserr_phase_name(uint16_t phase);
 
-#endif /* WS63_SYSERR_H */
+#endif /* BBOX_WS63_SYSERR_H */

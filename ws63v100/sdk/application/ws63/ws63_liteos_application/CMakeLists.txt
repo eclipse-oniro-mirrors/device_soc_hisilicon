@@ -10,7 +10,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/clock_init.c
 
     ${CMAKE_CURRENT_SOURCE_DIR}/blackbox/main.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/blackbox/ws63_syserr.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/blackbox/syserr.c
     ${CMAKE_CURRENT_SOURCE_DIR}/blackbox/blackbox_adapter_impl.c
 )
 

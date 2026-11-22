@@ -610,7 +610,8 @@ static void hw_init(void)
     uapi_nv_init();
 #if defined(CONFIG_OTA_UPDATE_SUPPORT)
 #if (defined(CONFIG_NV_SUPPORT_OTA_UPDATE) && (defined(NV_YES)) && (CONFIG_NV_SUPPORT_OTA_UPDATE == NV_YES))
-    (void)ws63_upg_init();
+    extern errcode_t upg_init(void);
+    (void)upg_init();
     (void)uapi_drv_cipher_hash_init();
     (void)nv_upg_upgrade_task_process();
 #endif
