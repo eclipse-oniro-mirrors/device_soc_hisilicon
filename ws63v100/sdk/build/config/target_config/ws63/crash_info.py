@@ -1,16 +1,5 @@
 
-# Copyright (c) 2020 HiSilicon (Shanghai) Technologies CO., LIMITED.
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright (c) 2026 HiSilicon (Shanghai) Technologies CO., LIMITED.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -29,7 +18,7 @@ import os
 path = sys.argv[1:]
 
 bin_path = "./crashinfo.bin"
-format_path  = "./crashinfo.txt"
+format_path = "./crashinfo.txt"
 if len(path) >= 1:
     for i in path:
         if i.endswith("bin") and os.path.isfile(i):
@@ -41,14 +30,26 @@ if len(path) >= 1:
 txt_path = "./crashinfo_bin.txt"
 ret = []
 
+# 崩溃分区记录头布局（与 exception_riscv.c 的 crashinfo_save 一致）：
+#   |4B magic("CRB1"=0x43524231, 最后写入作完成标志)|4B version|
+#   |4B group_cnt|group_cnt*4B group_size[]|4B data_len| 数据区 |
+#   数据区末尾：|2B crc16(CRC16-CCITT, init 0)|4B tail magic("1BRC"=0x31425243)|
+CRASH_MAGIC = 0x43524231
+CRASH_TAIL_MAGIC = 0x31425243
+CRASH_HEADER_SIZE = 56  # magic + version + group_cnt + group_size[10] + data_len
+LOS_TASK_CB_SIZE = 108  # sizeof(LosTaskCB), group_size[7] 缺失时的回落值
+MEM_STATUS_WORDS = 6    # 死机时刻内存池快照字数
+
+
 def exc_info_get_phase(phase):
     str = {
-        0 : "Init",
-        1 : "Task",
-        2 : "Irq",
-        3 : "Exc"
+        0: "Init",
+        1: "Task",
+        2: "Irq",
+        3: "Exc"
     }
     return str.get(phase, None)
+
 
 def task_info_get_status(status):
     if status & 0x10 == 0x10:
@@ -70,6 +71,18 @@ def task_info_get_status(status):
     else:
         return "Invalid"
 
+
+def crc16_ccitt(data):
+    """CRC16-CCITT (x16+x12+x5+1, init 0)，与固件侧 CrashinfoCrc16 逐位实现一致"""
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) if (crc & 0x8000) else (crc << 1)
+            crc &= 0xFFFF
+    return crc
+
+
 if __name__ == "__main__":
     with open(bin_path, 'rb') as file:
         data = file.read()
@@ -89,23 +102,48 @@ if __name__ == "__main__":
 
     file = open(bin_path, "rb")
     with open(format_path,'w') as write_file:
-        flag = struct.unpack('<I', file.read(4))[0]
-        write_file.write(f"{hex(flag)}" + '\n')
-        group_cnt = struct.unpack('<I', file.read(4))[0]
+        # ---- header: magic / version / group_cnt / group_size[] / data_len ----
+        magic = struct.unpack('<I', file.read(4))[0]
+        if magic != CRASH_MAGIC:
+            print(f"no valid crash record (magic={hex(magic)}), partition may be empty or cleared")
+            sys.exit(1)
+        version = struct.unpack('<I', file.read(4))[0]
+        write_file.write(f"magic:{hex(magic)} version:{version}\n")
 
+        group_cnt = struct.unpack('<I', file.read(4))[0]
         # GROUP SIZE INFO
         group_size = []
         for i in range(group_cnt):
             group_single_size = struct.unpack('<I', file.read(4))[0]
             group_size.append(group_single_size)
-        file.seek(4,1)
-        # TASK NAME
+        write_file.write('group_cnt:' + str(group_cnt) + ' group_size:' +
+            ' '.join(str(s) for s in group_size) + '\n')
+
+        data_len = struct.unpack('<I', file.read(4))[0]
+        write_file.write('data_len:' + str(data_len) + '\n')
+
+        # ---- 完整性校验：数据区 CRC16 + 尾标志 ----
+        if data_len > 0:
+            data_start = file.tell()
+            region = file.read(data_len)
+            stored_crc = struct.unpack('<H', file.read(2))[0]
+            tail_magic = struct.unpack('<I', file.read(4))[0]
+            calc_crc = crc16_ccitt(region)
+            if (tail_magic == CRASH_TAIL_MAGIC) and (calc_crc == stored_crc):
+                write_file.write(f"crc16:0x{stored_crc:04x} verified OK\n")
+            else:
+                write_file.write(f"crc16 MISMATCH (calc 0x{calc_crc:04x}, stored 0x{stored_crc:04x}, "
+                    f"tail {hex(tail_magic)}) - record may be torn or dirty\n")
+            file.seek(data_start)  # 回到数据区起点继续解析
+
+        # ---- TASK NAME：以 name_len 字为准（group_size 全零的截断记录同样可解） ----
+        task_name_len = struct.unpack('<I', file.read(4))[0]
         write_file.write('task_name:')
-        for i in range(group_size[0] - 1):
-            char = struct.unpack('<c', file.read(1))[0]
-            write_file.write(str(char)[2])
+        if 0 < task_name_len < 256:
+            name = struct.unpack(f'<{task_name_len}s', file.read(task_name_len))[0]
+            write_file.write(name.decode('ascii', errors='replace'))
         write_file.write('\n')
-        file.seek(1,1)
+        file.seek(1, 1)  # 跳过 '\0'
         # EXC INFO
         write_file.write('==== EXC INFO ====\n')
         exc_info_phase = struct.unpack('<H', file.read(2))[0]
@@ -217,12 +255,17 @@ if __name__ == "__main__":
         write_file.write('----              -------------       ---    --------   ------       ---------    ' +
             '---------      ----------   ----------   -----        ---------\n')
         ## WATERLINE INFO
+        # 正常记录长度在 group_size[4]；全零的截断记录(4KB溢出路径)长度未落盘，
+        # 回落到当前内核任务槽数 36 字（板上实测 waterline_len=144，与固件侧
+        # syserr 运行时向内核查询 OsTaskWaterLineArrayGet 的做法对应）
+        wl_words = (group_size[4] // 4) if group_size[4] > 0 else 36
         waterline_group = []
-        for i in range(group_size[4] // 4):
+        for i in range(wl_words):
             waterline = struct.unpack('<I', file.read(4))[0]
             waterline_group.append(waterline)
         ## TASK INFO
-        task_info_size = group_size[7] if group_size[7] > 0 else 96
+        # group_size[7]=sizeof(LosTaskCB)；全零的截断记录回落到当前内核实测值
+        task_info_size = group_size[7] if group_size[7] > 0 else LOS_TASK_CB_SIZE
         task_info_cnt = struct.unpack('<I', file.read(4))[0]
         task_info_total_size = group_size[6] // task_info_size
         ## TASK NAME INFO
@@ -241,6 +284,10 @@ if __name__ == "__main__":
 
         task_info_addr = file.tell()
         task_info_index = 0
+        # 脏数据钳制：task_num 过大时 seek/read 会越过文件尾导致解析异常，
+        # 上限以实际文件剩余空间能容纳的条目数为准
+        max_tasks = max((len(data) - task_info_addr) // max(task_info_size, 1), 0)
+        task_num = min(task_num, max_tasks)
         for i in range(task_num):
             if task_info_index >= len(task_name_arr):
                 break
@@ -268,7 +315,7 @@ if __name__ == "__main__":
             task_info_param10 = struct.unpack('<I', file.read(4))[0]
             task_info_param11 = struct.unpack('<I', file.read(4))[0]
             task_info_eventmask = struct.unpack('<I', file.read(4))[0]
-            
+
             write_file.write(''.join(task_name_arr[task_info_index]).ljust(18))
             write_file.write(f"{hex(task_info_taskEntry)}".ljust(20))
             write_file.write(f"{hex(task_info_taskId)}".ljust(7))
@@ -283,4 +330,18 @@ if __name__ == "__main__":
             write_file.write(f'{hex(task_info_eventmask)}' + '\n')
             task_info_index += 1
             line_index = 0
+
+        # ---- MEM SNAPSHOT：位于 CB 数组之后（死机时刻内存池快照，6 个字） ----
+        if task_num > 0:
+            mem_offset = task_info_addr + task_num * task_info_size
+            file.seek(mem_offset, 0)
+            mem_words = struct.unpack(f'<{MEM_STATUS_WORDS}I', file.read(MEM_STATUS_WORDS * 4))
+            if mem_words[0] != 0xFFFFFFFF and mem_words[1] != 0xFFFFFFFF:
+                write_file.write('==== MEM SNAPSHOT (crash time) ====\n')
+                write_file.write('totalUsed:' + str(mem_words[0]) + '\n')
+                write_file.write('totalFree:' + str(mem_words[1]) + '\n')
+                write_file.write('maxFreeNode:' + str(mem_words[2]) + '\n')
+                write_file.write('usedNodeNum:' + str(mem_words[3]) + '\n')
+                write_file.write('freeNodeNum:' + str(mem_words[4]) + '\n')
+                write_file.write('usageWaterLine:' + str(mem_words[5]) + '\n')
     print('crash info resolve done')
