@@ -110,7 +110,8 @@ target = {
 
             'xo_trim_port',
             "mqtt",
-            "coap"
+            "coap",
+            "at_core"
         ],
         'ccflags': [
             "-DBOARD_ASIC", '-DPRE_ASIC',
