@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024 HiSilicon (Shanghai) Technologies CO., LIMITED.
+ * Copyright (c) 2026 HiSilicon (Shanghai) Technologies CO., LIMITED.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -68,10 +68,64 @@ static bool ReadCrashFlash(uint32_t base, uint32_t part_size, uint32_t offset, v
     return true;
 }
 
+/* CRC16-CCITT (x16+x12+x5+1, init 0) - same bit-by-bit form as CrashinfoCrc16() on the chip side. */
+static uint16_t SyserrCrc16(uint16_t crc, const uint8_t* buf, uint32_t len)
+{
+    uint32_t i;
+    int32_t j;
+
+    if (buf == NULL) {
+        return crc;
+    }
+    for (i = 0; i < len; i++) {
+        crc ^= (uint16_t)((uint32_t)buf[i] << 8);
+        for (j = 0; j < 8; j++) {
+            crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
 /*
- * Read and validate the crash record header: flag word, group_cnt and the
- * group_size[] table, then extract the block lengths the chip side publishes
- * in that table:
+ * Verify the CRC16 the chip side stored right after the data region
+ * (|...data...|crc16(2B)|tail magic(4B)|). Reads the region back in 64B
+ * chunks so no big buffer is needed. A mismatch means the record is torn or
+ * dirty - reject it instead of parsing garbage.
+ */
+static bool VerifyCrashCrc(uint32_t base, uint32_t part_size, uint32_t data_off, uint32_t data_len)
+{
+    uint16_t crc = 0;
+    uint16_t stored = 0;
+    uint8_t buf[64];
+    uint32_t pos = 0;
+
+    if ((data_len == 0) || (data_off > part_size) || (data_len > (part_size - data_off))) {
+        SYSERR_PRINT_ERR("bad data region: off 0x%x len %u, part 0x%x\n", data_off, data_len, part_size);
+        return false;
+    }
+    while (pos < data_len) {
+        uint32_t chunk = ((data_len - pos) > sizeof(buf)) ? sizeof(buf) : (data_len - pos);
+        if (!ReadCrashFlash(base, part_size, data_off + pos, buf, chunk)) {
+            return false;
+        }
+        crc = SyserrCrc16(crc, buf, chunk);
+        pos += chunk;
+    }
+    /* stored crc sits at the end of the data region, before the tail magic */
+    if (!ReadCrashFlash(base, part_size, data_off + data_len, &stored, sizeof(stored))) {
+        return false;
+    }
+    if (crc != stored) {
+        SYSERR_PRINT_ERR("crash record CRC mismatch: calc 0x%x stored 0x%x\n", crc, stored);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Read and validate the crash record header: magic, version, group_cnt, the
+ * group_size[] table and data_len, then extract the block lengths the chip
+ * side publishes in that table:
  *   group_size[4] = water line array bytes   (uint32 words)
  *   group_size[5] = task list block bytes
  *   group_size[6] = LosTaskCB array bytes
@@ -83,20 +137,30 @@ static bool ReadCrashHeader(uint32_t base, uint32_t part_size, uint32_t* offset,
 {
     uint32_t group_cnt;
     uint32_t group_size[BBOX_CRASH_GROUP_CNT];
-    uint32_t flag;
+    uint32_t magic;
+    uint32_t version;
+    uint32_t data_len;
 
     /*
      * Header layout (as written by exception_riscv.c crashinfo_save):
-     *   |4B flag(0xdeadbeef)|4B group_cnt|group_cnt*4B group_size[]|
+     *   |4B magic("CRB1", written LAST as the completion flag)|4B version|
+     *   |4B group_cnt|group_cnt*4B group_size[]|4B data_len| data region ...
      *   |4B task_name_len|task_name_len+1 bytes task name|ExcInfo|ExcContext|...
-     * flag was already validated by crashinfo_status_get(); re-read as self check.
+     * magic was already validated by crashinfo_status_get(); re-read as self check.
      */
-    if (!ReadCrashFlash(base, part_size, *offset, &flag, sizeof(flag))) {
+    if (!ReadCrashFlash(base, part_size, *offset, &magic, sizeof(magic))) {
         return false;
     }
-    if (flag != BBOX_CRASH_FLAG) {
-        SYSERR_PRINT_ERR("bad crash flag: 0x%x\n", flag);
+    if (magic != BBOX_CRASH_FLAG) {
+        SYSERR_PRINT_ERR("bad crash magic: 0x%x\n", magic);
         return false;
+    }
+    *offset += sizeof(uint32_t);
+    if (!ReadCrashFlash(base, part_size, *offset, &version, sizeof(version))) {
+        return false;
+    }
+    if (version != BBOX_CRASH_VERSION) {
+        SYSERR_PRINT_INFO("crash record version %u != %u, layout may differ\n", version, BBOX_CRASH_VERSION);
     }
     *offset += sizeof(uint32_t);
     if (!ReadCrashFlash(base, part_size, *offset, &group_cnt, sizeof(uint32_t))) {
@@ -127,6 +191,15 @@ static bool ReadCrashHeader(uint32_t base, uint32_t part_size, uint32_t* offset,
         out->mem_status_size = group_size[8];
     } else {
         out->mem_status_size = BBOX_MEM_STATUS_SIZE;
+    }
+
+    /* data_len word closes the header; the data region follows it */
+    if (!ReadCrashFlash(base, part_size, *offset, &data_len, sizeof(data_len))) {
+        return false;
+    }
+    *offset += sizeof(uint32_t);
+    if (!VerifyCrashCrc(base, part_size, *offset, data_len)) {
+        return false;
     }
     return true;
 }
@@ -500,6 +573,8 @@ static void ReadCrashMemSnapshot(uint32_t base, uint32_t part_size, uint32_t cb_
                 out->mem_free_node_num = mem_words[4];
                 out->mem_usage_waterline = (words >= 6) ? mem_words[5] : 0;
                 out->mem_valid = true;
+                SYSERR_PRINT_INFO("crash-time mem snapshot in use: used %u, free %u\n",
+                    out->mem_total_used, out->mem_total_free);
             }
         }
     }

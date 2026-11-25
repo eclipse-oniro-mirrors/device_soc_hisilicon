@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021 Huawei Device Co., Ltd.
+ * Copyright (c) 2026 HiSilicon (Shanghai) Technologies CO., LIMITED.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -49,9 +49,10 @@
 #define BBOX_SEG_BUF_SIZE 512
 
 /*
- * Log version. Can be injected at build time via PRIVATE_DEFINES with
- * -DBBOX_LOG_VERSION=\"...\"; falls back to SDK_VERSION (defined in
- * target_config.py, e.g. "1.10.101") when not injected.
+ * Log version. Injected at build time by CMakeLists.txt as
+ * "<SDK version>+<git short hash>" (auto-generated, nothing to maintain),
+ * in the spirit of 3861's compile-time kernel_ver. Falls back to plain
+ * SDK_VERSION (target_config.py) when the injection is absent.
  */
 #ifndef BBOX_LOG_VERSION
 #ifdef SDK_VERSION
@@ -62,9 +63,10 @@
 #endif
 
 /*
- * Debug prints. -def=BBOX_QUIET
+ * Debug prints. BBOX_QUIET (release) silences them, same direction as the
+ * SYSERR_PRINT_* pair in syserr.c.
  */
-#ifndef BBOX_QUIET
+#ifdef BBOX_QUIET
 #define BBOX_DEBUG_INFO(format, ...) \
     do {                             \
     } while (0)
@@ -203,9 +205,11 @@ static void SaveMemInfo(const char* filePath)
 
 /*
  * task segment matches 3861. Status/StackSize/stack range come from the
- * faulting task's LosTaskCB on flash; StackPeak is converted to the peak
- * used amount (stack size - minimum free). StackIndex/RealSP are
- * 3861-specific with no ws63 equivalent, always 0.
+ * faulting task's LosTaskCB on flash. StackPeak is the kernel water line
+ * of the faulting task, i.e. the peak USED bytes - the same semantics as
+ * 3861's syserr_task_info.stack_peak (hi_crash.h: "stack peak.栈使用峰值").
+ * The guard rejects a water line larger than the stack (dirty flash).
+ * StackIndex/RealSP are 3861-specific with no ws63 equivalent, always 0.
  */
 static void SaveTaskInfo(const char* filePath)
 {
@@ -223,7 +227,7 @@ static void SaveTaskInfo(const char* filePath)
 
     if (g_syserr.crash_task_found) {
         if ((g_syserr.thrd_pid < g_syserr.waterline_cnt) && (g_syserr.waterline[g_syserr.thrd_pid] <= stkSize)) {
-            stkPeak = stkSize - g_syserr.waterline[g_syserr.thrd_pid];
+            stkPeak = g_syserr.waterline[g_syserr.thrd_pid];
         }
         if ((stkTop != 0) && (stkSize != 0)) {
             stkLo = stkTop;

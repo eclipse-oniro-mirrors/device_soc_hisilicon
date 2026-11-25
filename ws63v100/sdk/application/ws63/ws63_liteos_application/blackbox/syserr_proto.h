@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024 HiSilicon (Shanghai) Technologies CO., LIMITED.
+ * Copyright (c) 2026 HiSilicon (Shanghai) Technologies CO., LIMITED.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -27,10 +27,17 @@
 /*
  * Chip-side crash record flag, implemented in
  * middleware/chips/ws63/exception/exception_riscv.c and only present when
- * CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH is enabled.
+ * CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH is enabled. Builds without the
+ * config (e.g. the XTS gate variant) link against these inline no-op
+ * fallbacks instead, so syserr degrades to "no crash info" gracefully.
  */
+#ifdef CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH
 extern bool crashinfo_status_get(void);
 extern void crashinfo_clr(void);
+#else
+static inline bool crashinfo_status_get(void) { return false; }
+static inline void crashinfo_clr(void) { }
+#endif
 
 /* Kernel memory pool info accessor and the internal heap base. */
 extern uint32_t LOS_MemInfoGet(void* pool, void* pool_status);
