@@ -1,5 +1,5 @@
 /*
- *   Copyright (c) 2020 HiSilicon (Shanghai) Technologies CO., LIMITED.
+ *   Copyright (c) 2026 HiSilicon (Shanghai) Technologies CO., LIMITED.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -51,6 +51,7 @@
 #include "los_sched_pri.h"
 #include "los_task_pri.h"
 #include "los_sem_pri.h"
+#include "los_memory.h"
 #endif
 #include "fcntl.h"
 #include "unistd.h"
@@ -119,10 +120,18 @@
 #define STACK_SAVE_SIZE (STACK_SAVE_DEPTH * 8 + 4) /* |4B:count|4B:sp 4B:sp_content|4B:sp 4B:sp_content|...| */
 #define BASE_ADDR 0x200000
 #define CRASHINFO_GROUP_CNT 10
+#define CRASHINFO_MEM_STATUS_WORDS 6   /* 死机时刻内存池快照：6 个 uint32，布局与适配层对齐 */
 #define INVALID_SEM_ID  0xFFFFFFFF
 #define TASK_NAME_MAX 23
 
-static uint32_t g_crashinfo_flag = 0xdeadbeef;
+/*
+ * crash 分区头部：magic + version + group_cnt + group_size[CNT] + data_len。
+ * magic 作为「保存完成」标志（最后写入），status_get 只认 magic。
+ * 对标 hi3861 hi_syserr_info 的 sig_s/sig_e + log_ver 头尾校验思想。
+ */
+#define CRASHINFO_MAGIC       0x43524231U  /* "CRB1" */
+#define CRASHINFO_TAIL_MAGIC  0x31425243U  /* "1BRC" */
+#define CRASHINFO_VERSION     1
 #endif
 
 #if defined(USE_CMSIS_OS) && defined(__LITEOS__)
@@ -720,6 +729,42 @@ uint32_t read_from_flash(uint32_t flash_addr, uint8_t *read_buffer, uint32_t rea
     return uapi_sfc_reg_read(flash_addr, read_buffer, read_size);
 }
 
+/* CRC16-CCITT (x16+x12+x5+1, init 0)，与 uapi_crc16 一致，逐位实现避免查表占用 ROM */
+static uint16_t CrashinfoCrc16(uint16_t crc, const uint8_t *buf, uint32_t len)
+{
+    uint32_t i;
+    int32_t j;
+
+    if (buf == NULL) {
+        return crc;
+    }
+    for (i = 0; i < len; i++) {
+        crc ^= (uint16_t)(buf[i]) << 8;
+        for (j = 0; j < 8; j++) {
+            crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+/* 分块读回 flash 数据区计算 CRC，避免一次性读回整块占用栈 */
+static uint16_t CrashinfoFlashCrc(uint32_t flash_addr, uint32_t len)
+{
+    uint16_t crc = 0;
+    uint8_t buf[64];
+    uint32_t pos = 0;
+
+    while (pos < len) {
+        uint32_t chunk = (len - pos > sizeof(buf)) ? (uint32_t)sizeof(buf) : (len - pos);
+        if (uapi_sfc_reg_read(flash_addr + pos, buf, chunk) != ERRCODE_SUCC) {
+            break;
+        }
+        crc = CrashinfoCrc16(crc, buf, chunk);
+        pos += chunk;
+    }
+    return crc;
+}
+
 static inline bool crashinfo_flash_addr_get(uint32_t *flash_save_addr, uint32_t *flash_save_size)
 {
     partition_information_t info = {0};
@@ -847,12 +892,17 @@ static errcode_t crashinfo_size_check(uint32_t flash_save_size, uint32_t *crashi
     OsTaskWaterLineArrayGet(&waterline_addr, &waterline_len);
     OsTaskCBArrayGet(&cbarray_addr, &cbarray_len);
     uint32_t task_info_size = crashinfo_taskinfo_get_size((LosTaskCB *)cbarray_addr);
-    uint32_t need_space = sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) * CRASHINFO_GROUP_CNT +
+    uint32_t mem_status_size = CRASHINFO_MEM_STATUS_WORDS * sizeof(uint32_t);
+    /* header 固定开销：magic + version + group_cnt + data_len + group_size[] */
+    uint32_t header_size = sizeof(uint32_t) * 4 + sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
+    /* 数据尾部：crc16 + tail_magic */
+    uint32_t crc_tail_size = sizeof(uint16_t) + sizeof(uint32_t);
+    uint32_t need_space = header_size + crc_tail_size +
         sizeof(uint32_t) + strlen(task_name) + 1 + sizeof(g_excInfo) + sizeof(exc_context_t) + STACK_SAVE_SIZE +
-        waterline_len + task_info_size + sizeof(uint32_t) + cbarray_len;
-    *left_size = flash_save_size - (sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) * CRASHINFO_GROUP_CNT +
+        waterline_len + task_info_size + sizeof(uint32_t) + cbarray_len + mem_status_size;
+    *left_size = flash_save_size - (header_size + crc_tail_size +
         sizeof(uint32_t) + strlen(task_name) + 1 + sizeof(g_excInfo) + sizeof(exc_context_t) + STACK_SAVE_SIZE +
-        waterline_len + task_info_size + sizeof(uint32_t));
+        waterline_len + task_info_size + sizeof(uint32_t) + mem_status_size);
     if (need_space > flash_save_size) {
         PRINT("No Space to Save the whole Crash Info\r\n");
         return ERRCODE_FAIL;
@@ -866,6 +916,7 @@ static errcode_t crashinfo_size_check(uint32_t flash_save_size, uint32_t *crashi
     crashinfo_group_size[crashinfo_group_index++] = task_info_size;
     crashinfo_group_size[crashinfo_group_index++] = cbarray_len;
     crashinfo_group_size[crashinfo_group_index++] = sizeof(LosTaskCB);
+    crashinfo_group_size[crashinfo_group_index++] = mem_status_size;
     return ERRCODE_SUCC;
 }
 
@@ -896,12 +947,26 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
         PRINT("Erase Flash Failed\r\n");
         return;
     }
-    flash_save_offset += sizeof(uint32_t);
+    /*
+     * header: |magic|version|group_cnt|group_size[]|data_len|.
+     * magic 和 data_len 在此处跳过不写（保持擦除态 0xFF），真实值在保存流程
+     * 末尾写入：NOR flash 编程只能 1→0，先预写 0 再覆盖的话最终读回永远是 0
+     * （本 bug 的实测症状：w[0]=0、w[13]=0，其余数据完好）。
+     */
+    uint32_t magic = CRASHINFO_MAGIC;
+    uint32_t version = CRASHINFO_VERSION;
+    flash_save_offset += sizeof(magic); /* magic 字：占位跳过，最后写入 */
+    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&version, sizeof(version));
+    flash_save_offset += sizeof(version);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&crashinfo_group_cnt, sizeof(uint32_t));
     flash_save_offset += sizeof(uint32_t);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&crashinfo_group_size, sizeof(uint32_t) *
         CRASHINFO_GROUP_CNT);
     flash_save_offset += sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
+    uint32_t data_len_offset = flash_save_offset;
+    uint32_t data_len;
+    flash_save_offset += sizeof(uint32_t); /* data_len 字：占位跳过，最后回填 */
+    uint32_t data_start = flash_save_offset;   /* 数据区起始（绝对 flash 地址） */
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&task_name_len, sizeof(uint32_t));
     flash_save_offset += sizeof(uint32_t);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)task_name, task_name_len + 1);
@@ -921,7 +986,36 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
     crashinfo_taskinfo_save(flash_save_offset, (const LosTaskCB *)cbarray_addr);
     flash_save_offset += task_info_size;
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)cbarray_addr, cbarray_len);
-    uapi_sfc_reg_write(flash_save_addr, (uint8_t *)(uintptr_t)&g_crashinfo_flag, sizeof(uint32_t));
+    flash_save_offset += cbarray_len;
+    /* 死机时刻内存池快照：放在最后、flag 之前，采集失败则填 0，不影响前面已保存的现场 */
+    {
+        uint32_t mem_status[CRASHINFO_MEM_STATUS_WORDS] = {0};
+        LOS_MEM_POOL_STATUS pool_info;
+        (void)memset_s(&pool_info, sizeof(pool_info), 0, sizeof(pool_info));
+        if (LOS_MemInfoGet(m_aucSysMem0, &pool_info) == 0) {
+            mem_status[0] = pool_info.uwTotalUsedSize;
+            mem_status[1] = pool_info.uwTotalFreeSize;
+            mem_status[2] = pool_info.uwMaxFreeNodeSize;
+            mem_status[3] = pool_info.uwUsedNodeNum;
+            mem_status[4] = pool_info.uwFreeNodeNum;
+#ifdef LOSCFG_MEM_TASK_STAT
+            mem_status[5] = pool_info.uwUsageWaterLine;
+#endif
+        }
+        uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)mem_status, sizeof(mem_status));
+        flash_save_offset += sizeof(mem_status);
+    }
+    /* 数据区结束：计算长度并写 CRC + 尾标志，再回填 data_len 与 magic */
+    data_len = flash_save_offset - data_start;
+    uint16_t crc = CrashinfoFlashCrc(data_start, data_len);
+    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&crc, sizeof(crc));
+    flash_save_offset += sizeof(crc);
+    uint32_t tail_magic = CRASHINFO_TAIL_MAGIC;
+    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&tail_magic, sizeof(tail_magic));
+    flash_save_offset += sizeof(tail_magic);
+    uapi_sfc_reg_write(data_len_offset, (uint8_t *)(uintptr_t)&data_len, sizeof(data_len));
+    magic = CRASHINFO_MAGIC;
+    uapi_sfc_reg_write(flash_save_addr, (uint8_t *)(uintptr_t)&magic, sizeof(magic));
 }
 
 bool crashinfo_status_get(void)
@@ -933,9 +1027,9 @@ bool crashinfo_status_get(void)
         PRINT("No Space to Save Crash Info\r\n");
         return false;
     }
-    uint32_t save_flag = 0;
-    uapi_sfc_reg_read(flash_save_addr, (uint8_t *)(uintptr_t)&save_flag, sizeof(uint32_t));
-    if (save_flag == g_crashinfo_flag) {
+    uint32_t magic = 0;
+    uapi_sfc_reg_read(flash_save_addr, (uint8_t *)(uintptr_t)&magic, sizeof(uint32_t));
+    if (magic == CRASHINFO_MAGIC) {
         return true;
     }
     return false;
@@ -949,8 +1043,8 @@ void crashinfo_clr(void)
         PRINT("No Space to Save Crash Info\r\n");
         return;
     }
-    uint32_t save_flag = 0;
-    uapi_sfc_reg_write(flash_save_addr, (uint8_t *)(uintptr_t)&save_flag, sizeof(uint32_t));
+    uint32_t magic = 0;
+    uapi_sfc_reg_write(flash_save_addr, (uint8_t *)(uintptr_t)&magic, sizeof(uint32_t));
 }
 
 void crashinfo_dump(void)
@@ -961,10 +1055,10 @@ void crashinfo_dump(void)
         PRINT("No Space to Save Crash Info\r\n");
         return;
     }
-    uint32_t save_flag = 0;
+    uint32_t magic = 0;
     uint32_t flash_save_offset = flash_save_addr;
-    uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)&save_flag, sizeof(uint32_t));
-    if (save_flag != g_crashinfo_flag) {
+    uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)&magic, sizeof(uint32_t));
+    if (magic != CRASHINFO_MAGIC) {
         PRINT("Crash info nil\r\n");
         return;
     }
@@ -975,9 +1069,11 @@ void crashinfo_dump(void)
     OsTaskWaterLineArrayGet(&waterline_addr, &waterline_len);
     OsTaskCBArrayGet(&cbarray_addr, &cbarray_len);
     PRINT("--------------Last Crash info dump--------------\r\n");
-    flash_save_offset += sizeof(uint32_t);
-    flash_save_offset += sizeof(uint32_t);
-    flash_save_offset += sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
+    flash_save_offset += sizeof(uint32_t);   /* magic */
+    flash_save_offset += sizeof(uint32_t);   /* version */
+    flash_save_offset += sizeof(uint32_t);   /* group_cnt */
+    flash_save_offset += sizeof(uint32_t) * CRASHINFO_GROUP_CNT;   /* group_size[] */
+    flash_save_offset += sizeof(uint32_t);   /* data_len */
 
     uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)&task_name_len, sizeof(uint32_t));
     flash_save_offset += sizeof(uint32_t);
