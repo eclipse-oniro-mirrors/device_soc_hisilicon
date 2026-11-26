@@ -20,6 +20,7 @@
  *   ? | help  打印命令说明
  *   crash    向非法地址写入，触发 store access fault
  *   log      完整读取 /kernel_fault.log 并打印（只读，不删除文件）
+ *   clear    删除 /kernel_fault.log 并清除崩溃分区标志（调试用，恢复干净现场）
  *   raw      打印崩溃分区头 16 个字（诊断 magic/data_len 实际内容）
  *   dump     调用内核 crashinfo_dump() 解析崩溃分区
  *
@@ -46,6 +47,7 @@
 #include "ohos_init.h"
 #include "partition.h"
 #include "sfc.h"
+#include "syserr.h"
 #include "uart.h"
 
 #define BBOX_SHELL_LINE_MAX       32
@@ -88,6 +90,7 @@ static void BBoxShellHelp(void)
           "  ? | help : show this help\r\n"
           "  crash    : trigger a store fault to verify crash log saving\r\n"
           "  log      : dump crash log to uart (read-only, file is kept)\r\n"
+          "  clear    : delete crash log file and clear the crash flag (debug)\r\n"
           "  raw      : print first 16 words of the crash partition\r\n"
           "  dump     : kernel-side crashinfo_dump() of the crash partition\r\n");
 }
@@ -178,11 +181,39 @@ static void BBoxShellDumpLog(void)
 }
 
 /*
+ * 清空现场（调试用）：删除 /kernel_fault.log 并清除崩溃分区标志，恢复到
+ * "触发→落盘→转存"可完整演示的干净状态。log 命令保持只读不变——文件是
+ * 唯一现场证据，正常流程里只被下一次崩溃覆盖，手动清空仅限调试场景。
+ * syserr_clr 在未开 crashinfo 的构建里是 syserr_proto.h 的 inline 空实现，
+ * 这里调用始终安全，且顺带覆盖"已死机但尚未转存"的中途状态。
+ */
+static void BBoxShellClearLog(void)
+{
+    const char *path = GetFaultLogPath();
+    unsigned int size = 0;
+
+    if (path == NULL) {
+        PRINT("bbox: clear: bad log path\r\n");
+        return;
+    }
+    if ((fs_adapt_stat(path, &size) != 0) || (size == 0)) {
+        PRINT("bbox: clear: no crash log found\r\n");
+    } else if (fs_adapt_delete(path) != 0) {
+        PRINT("bbox: clear: delete %s failed\r\n", path);
+        return;
+    } else {
+        PRINT("bbox: clear: %s (%u bytes) deleted\r\n", path, size);
+    }
+    syserr_clr();
+    PRINT("bbox: clear: crash flag cleared, ready for a fresh test\r\n");
+}
+
+/*
  * 命令表。整行精确匹配才执行；未构成完整命令时，若当前缓冲是某命令的
  * 前缀（如 "cra" 之于 "crash"）则保留继续输入，否则立即丢弃——串口助手
  * 误发的内容不会卡住后续命令，逐字符输入也能正常累积。
  */
-static const char *g_bbox_cmds[] = {"?", "help", "crash", "log", "raw", "dump"};
+static const char *g_bbox_cmds[] = {"?", "help", "crash", "log", "clear", "raw", "dump"};
 
 static bool BBoxIsCmdPrefix(const char *s)
 {
@@ -210,6 +241,8 @@ static bool BBoxShellTryExec(void)
         BBoxShellCrash();
     } else if (strcmp(g_bbox_line, "log") == 0) {
         BBoxShellDumpLog();
+    } else if (strcmp(g_bbox_line, "clear") == 0) {
+        BBoxShellClearLog();
     } else if (strcmp(g_bbox_line, "raw") == 0) {
         BBoxShellDumpRaw();
 #ifdef CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH
