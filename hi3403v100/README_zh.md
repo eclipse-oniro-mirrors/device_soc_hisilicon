@@ -36,7 +36,6 @@ Hi3403V100 是一颗面向视觉领域推出的专业 Ultra-HD Smart IP Camera S
 ## 目录结构
 
 ```bash
-├── bootloader                  # U-Boot / ATF 固件
 ├── BUILD.gn                    # 编译入口 GN 文件
 ├── build.sh                    # 构建入口
 ├── config                      # 编译配置
@@ -50,6 +49,8 @@ Hi3403V100 是一颗面向视觉领域推出的专业 Ultra-HD Smart IP Camera S
 │   └── sensor                  # Sensor 驱动
 └── modules                     # 内核模块
 ```
+
+> U-Boot / ATF 启动固件（`bootloader/`：fip.bin、boot_image_4GB.bin、uboot env、烧写表等）属于板级启动资产，已迁移至 `device_board_hisilicon` 仓的 `hispark_aifly/uboot/` 目录，编译期由板级 `uboot:build_uboot` 目标负责拷贝至 out 目录。
 
 ## 基础能力
 
@@ -90,14 +91,14 @@ Hi3403V100 是一颗面向视觉领域推出的专业 Ultra-HD Smart IP Camera S
 以下开源组件采用 GPL-2.0，各组件许可声明的出处见括号内说明：
 
 - **Linux 内核**（Linux-6.6）：内核源码与适配补丁取自 OpenHarmony 社区仓 kernel_linux / kernel_linux_patches，构建时由板级 `kernel.mk` 自动应用，许可遵循社区仓声明
-- **U-Boot**：随 `bootloader/` 以二进制形式分发，开源软件声明见本仓 `NOTICE` 中 "Das U-Boot 2020.01" 条目
+- **U-Boot**：以二进制形式随板级仓 `device_board_hisilicon` 的 `hispark_aifly/uboot/bootloader/` 分发，开源软件声明见本仓 `NOTICE` 中 "Das U-Boot 2020.01" 条目
 - **MPP 媒体处理平台**（component、cbb 等）：`hardware/mpp/component/LICENSE`、`hardware/mpp/cbb/LICENSE`
 - **OSAL 系统适配层**：`hardware/osal/LICENSE`
 - **interdrv 外设驱动**（MIPI RX/TX、sysconfig 等）：`hardware/interdrv/LICENSE`
 
 ### BSD 3-Clause License
 
-- **Trusted Firmware-A (TF-A)**：ARM 安全固件。本仓不含 TF-A 源码，TF-A 以预编译形式集成于 `bootloader/fip.bin` 固件中，遵循上游 BSD 3-Clause 许可。
+- **Trusted Firmware-A (TF-A)**：ARM 安全固件。本仓不含 TF-A 源码，TF-A 以预编译形式集成于板级仓 `hispark_aifly/uboot/bootloader/fip.bin` 固件中，遵循上游 BSD 3-Clause 许可。
 
 ### 兼容性说明
 
