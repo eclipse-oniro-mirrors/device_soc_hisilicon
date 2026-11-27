@@ -30,14 +30,14 @@ if len(path) >= 1:
 txt_path = "./crashinfo_bin.txt"
 ret = []
 
-# Crash-partition record header layout (matches crashinfo_save in
-# exception_riscv.c):
-#   |4B magic("CRB1"=0x43524231, written LAST as the completion flag)|4B version|
-#   |4B group_cnt|group_cnt*4B group_size[]|4B data_len| data region |
-#   data-region tail: |2B crc16(CRC16-CCITT, init 0)|4B tail magic("1BRC"=0x31425243)|
+# Crash-partition record header layout, matching crashinfo_save in
+# exception_riscv.c (sizes in bytes):
+#   magic CRB1 0x43524231 -- written LAST as the completion flag
+#   version -- then group_cnt and the group_size table, then data_len
+#   data region -- followed by the CRC16-CCITT checksum (init value 0)
+#   and the tail magic 1BRC 0x31425243
 CRASH_MAGIC = 0x43524231
 CRASH_TAIL_MAGIC = 0x31425243
-CRASH_HEADER_SIZE = 56  # magic + version + group_cnt + group_size[10] + data_len
 LOS_TASK_CB_SIZE = 108  # sizeof(LosTaskCB), fallback when group_size[7] is absent
 MEM_STATUS_WORDS = 6    # crash-time memory-pool snapshot words
 
@@ -256,16 +256,16 @@ if __name__ == "__main__":
             'WaterLine      StackPoint   TopOfStack   SemID        EventMask\n')
         write_file.write('----              -------------       ---    --------   ------       ---------    ' +
             '---------      ----------   ----------   -----        ---------\n')
-        ## WATERLINE INFO
+        # WATERLINE INFO
         # A normal record keeps its length in group_size[4]; truncated records
         # (4KB overflow path) with all-zero group_size carry no length on
         # flash, so fall back to the live kernel task-slot count of 36 words
         # (measured on board: waterline_len=144, matching the firmware-side
-        # syserr which queries OsTaskWaterLineArrayGet at runtime)
-        wl_words = (group_size[4] // 4) if group_size[4] > 0 else 36
-        # Dirty-data guard: never read past EOF, and keep the per-task table
-        # loop below safe when it indexes waterline_group
-        wl_words = min(wl_words, max((len(data) - file.tell()) // 4, 0))
+        # syserr which queries OsTaskWaterLineArrayGet at runtime).
+        # The EOF clamp never reads past the end of the partition and keeps
+        # the per-task table loop below safe when it indexes waterline_group.
+        wl_words = min((group_size[4] // 4) if group_size[4] > 0 else 36,
+                       max((len(data) - file.tell()) // 4, 0))
         waterline_group = []
         for i in range(wl_words):
             waterline = struct.unpack('<I', file.read(4))[0]
