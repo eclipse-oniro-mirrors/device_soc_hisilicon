@@ -117,8 +117,8 @@ if __name__ == "__main__":
         for i in range(group_cnt):
             group_single_size = struct.unpack('<I', file.read(4))[0]
             group_size.append(group_single_size)
-        write_file.write('group_cnt:' + str(group_cnt) + ' group_size:' +
-            ' '.join(str(s) for s in group_size) + '\n')
+        write_file.write('group_cnt:' + str(group_cnt))
+        write_file.write(' group_size:' + ' '.join(str(s) for s in group_size) + '\n')
 
         data_len = struct.unpack('<I', file.read(4))[0]
         write_file.write('data_len:' + str(data_len) + '\n')
@@ -133,8 +133,8 @@ if __name__ == "__main__":
             if (tail_magic == CRASH_TAIL_MAGIC) and (calc_crc == stored_crc):
                 write_file.write(f"crc16:0x{stored_crc:04x} verified OK\n")
             else:
-                write_file.write(f"crc16 MISMATCH (calc 0x{calc_crc:04x}, stored 0x{stored_crc:04x}, "
-                    f"tail {hex(tail_magic)}) - record may be torn or dirty\n")
+                write_file.write(f"crc16 MISMATCH (calc 0x{calc_crc:04x}, stored 0x{stored_crc:04x}, ")
+                write_file.write(f"tail {hex(tail_magic)}) - record may be torn or dirty\n")
             file.seek(data_start)  # back to the data-region start and keep parsing
 
         # ---- TASK NAME: trust name_len (truncated records with all-zero
@@ -252,27 +252,27 @@ if __name__ == "__main__":
         task_num = struct.unpack('<I', file.read(4))[0]
         # TASK INFO
         write_file.write('==== TASK INFO ====\n')
-        write_file.write('Name              TaskEntryAddr       TID    Priority   Status       StackSize    ' +
-            'WaterLine      StackPoint   TopOfStack   SemID        EventMask\n')
-        write_file.write('----              -------------       ---    --------   ------       ---------    ' +
-            '---------      ----------   ----------   -----        ---------\n')
+        write_file.write('Name              TaskEntryAddr       TID    Priority   Status       StackSize    ')
+        write_file.write('WaterLine      StackPoint   TopOfStack   SemID        EventMask\n')
+        write_file.write('----              -------------       ---    --------   ------       ---------    ')
+        write_file.write('---------      ----------   ----------   -----        ---------\n')
         # WATERLINE INFO
-        # A normal record keeps its length in group_size[4]; truncated records
-        # (4KB overflow path) with all-zero group_size carry no length on
-        # flash, so fall back to the live kernel task-slot count of 36 words
-        # (measured on board: waterline_len=144, matching the firmware-side
-        # syserr which queries OsTaskWaterLineArrayGet at runtime).
-        # The EOF clamp never reads past the end of the partition and keeps
-        # the per-task table loop below safe when it indexes waterline_group.
-        wl_words = min((group_size[4] // 4) if group_size[4] > 0 else 36,
-                       max((len(data) - file.tell()) // 4, 0))
+        # A normal record stores the water line length in the fourth group
+        # size entry; truncated records on the 4KB overflow path carry an
+        # all zero group size table and no length on flash, so fall back to
+        # the live kernel task slot count of 36 words. On board measurement
+        # gave a water line length of 144 bytes, matching what the firmware
+        # syserr layer queries via OsTaskWaterLineArrayGet at runtime.
+        # The EOF clamp below never reads past the partition end and keeps
+        # the per-task table loop safe when it indexes the water line list.
+        wl_words = min((group_size[4] // 4) if group_size[4] > 0 else 36, max((len(data) - file.tell()) // 4, 0))
         waterline_group = []
         for i in range(wl_words):
             waterline = struct.unpack('<I', file.read(4))[0]
             waterline_group.append(waterline)
-        ## TASK INFO
-        # group_size[7]=sizeof(LosTaskCB); truncated all-zero records fall back
-        # to the live kernel measured value
+        # TASK INFO
+        # The seventh group size entry holds the task control block size;
+        # truncated all zero records fall back to the live kernel measured value
         task_info_size = group_size[7] if group_size[7] > 0 else LOS_TASK_CB_SIZE
         task_info_cnt = struct.unpack('<I', file.read(4))[0]
         task_info_total_size = group_size[6] // task_info_size
