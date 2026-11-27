@@ -207,7 +207,7 @@ static void SaveMemInfo(const char* filePath)
  * task segment matches 3861. Status/StackSize/stack range come from the
  * faulting task's LosTaskCB on flash. StackPeak is the kernel water line
  * of the faulting task, i.e. the peak USED bytes - the same semantics as
- * 3861's syserr_task_info.stack_peak (hi_crash.h: "stack peak.栈使用峰值").
+ * 3861's syserr_task_info.stack_peak (hi_crash.h, the "stack peak" field).
  * The guard rejects a water line larger than the stack (dirty flash).
  * StackIndex/RealSP are 3861-specific with no ws63 equivalent, always 0.
  */

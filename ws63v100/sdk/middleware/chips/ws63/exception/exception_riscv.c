@@ -120,14 +120,15 @@
 #define STACK_SAVE_SIZE (STACK_SAVE_DEPTH * 8 + 4) /* |4B:count|4B:sp 4B:sp_content|4B:sp 4B:sp_content|...| */
 #define BASE_ADDR 0x200000
 #define CRASHINFO_GROUP_CNT 10
-#define CRASHINFO_MEM_STATUS_WORDS 6   /* 死机时刻内存池快照：6 个 uint32，布局与适配层对齐 */
+#define CRASHINFO_MEM_STATUS_WORDS 6   /* crash-time snapshot words, layout aligned with the adapter */
 #define INVALID_SEM_ID  0xFFFFFFFF
 #define TASK_NAME_MAX 23
 
 /*
- * crash 分区头部：magic + version + group_cnt + group_size[CNT] + data_len。
- * magic 作为「保存完成」标志（最后写入），status_get 只认 magic。
- * 对标 hi3861 hi_syserr_info 的 sig_s/sig_e + log_ver 头尾校验思想。
+ * Crash-partition header: magic + version + group_cnt + group_size[CNT] +
+ * data_len. magic doubles as the "save completed" flag (written last), and
+ * status_get only trusts magic. Mirrors the sig_s/sig_e + log_ver head/tail
+ * validation idea of hi3861's hi_syserr_info.
  */
 #define CRASHINFO_MAGIC       0x43524231U  /* "CRB1" */
 #define CRASHINFO_TAIL_MAGIC  0x31425243U  /* "1BRC" */
@@ -729,7 +730,8 @@ uint32_t read_from_flash(uint32_t flash_addr, uint8_t *read_buffer, uint32_t rea
     return uapi_sfc_reg_read(flash_addr, read_buffer, read_size);
 }
 
-/* CRC16-CCITT (x16+x12+x5+1, init 0)，与 uapi_crc16 一致，逐位实现避免查表占用 ROM */
+/* CRC16-CCITT (x16+x12+x5+1, init 0), same as uapi_crc16; a bit-by-bit
+ * implementation avoids spending ROM on a lookup table */
 static uint16_t CrashinfoCrc16(uint16_t crc, const uint8_t *buf, uint32_t len)
 {
     uint32_t i;
@@ -747,7 +749,8 @@ static uint16_t CrashinfoCrc16(uint16_t crc, const uint8_t *buf, uint32_t len)
     return crc;
 }
 
-/* 分块读回 flash 数据区计算 CRC，避免一次性读回整块占用栈 */
+/* Read the flash data region back in chunks for CRC, so the whole block
+ * never sits on the stack at once */
 static uint16_t CrashinfoFlashCrc(uint32_t flash_addr, uint32_t len)
 {
     uint16_t crc = 0;
@@ -893,9 +896,9 @@ static errcode_t crashinfo_size_check(uint32_t flash_save_size, uint32_t *crashi
     OsTaskCBArrayGet(&cbarray_addr, &cbarray_len);
     uint32_t task_info_size = crashinfo_taskinfo_get_size((LosTaskCB *)cbarray_addr);
     uint32_t mem_status_size = CRASHINFO_MEM_STATUS_WORDS * sizeof(uint32_t);
-    /* header 固定开销：magic + version + group_cnt + data_len + group_size[] */
+    /* fixed header overhead: magic + version + group_cnt + data_len + group_size[] */
     uint32_t header_size = sizeof(uint32_t) * 4 + sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
-    /* 数据尾部：crc16 + tail_magic */
+    /* data tail: crc16 + tail_magic */
     uint32_t crc_tail_size = sizeof(uint16_t) + sizeof(uint32_t);
     uint32_t need_space = header_size + crc_tail_size +
         sizeof(uint32_t) + strlen(task_name) + 1 + sizeof(g_excInfo) + sizeof(exc_context_t) + STACK_SAVE_SIZE +
@@ -918,6 +921,86 @@ static errcode_t crashinfo_size_check(uint32_t flash_save_size, uint32_t *crashi
     crashinfo_group_size[crashinfo_group_index++] = sizeof(LosTaskCB);
     crashinfo_group_size[crashinfo_group_index++] = mem_status_size;
     return ERRCODE_SUCC;
+}
+
+/*
+ * Bounded safe walk of the LiteOS bestfit heap, used instead of
+ * LOS_MemInfoGet() in exception context: the kernel walk trusts the free
+ * list blindly, and on heap-corruption crashes (the very scenario that
+ * brings us here) it can run into a fault or an endless loop and lose the
+ * already-captured scene.
+ *
+ * Layout for this build (rv32, los_memory.c bestfit; MEM_TASK_STAT /
+ * MUL_POOL / HEAD_BACKUP / LEAKCHECK off, kernel-internal SLAB on):
+ *   pool header: {pool(4), poolSize(4)} + slab control header = 76B
+ *   multi-dlnk head: 208B, first node = pool + 284
+ *   node: 16B (freeList 8 + preNode 4 + sizeAndFlag 4)
+ *   end sentinel: pool + poolSize - 16 (16B, used) - the kernel walk
+ *   counts it too, so we do the same to keep the numbers identical
+ * Every step is bounds-checked and the walk is step-limited; any
+ * inconsistency bails with all-zero stats so the remaining scene still
+ * saves intact.
+ */
+#define CRASHINFO_MEM_WALK_MAX_STEPS 200000U
+#define CRASHINFO_MEM_POOL_MAX_BYTES 0x100000U /* sane RAM bound, clamps a stomped header */
+#define CRASHINFO_MEM_NODE_SIZE      16U
+#define CRASHINFO_MEM_SIZE_MASK      0xC0000000U
+#define CRASHINFO_MEM_USED_FLAG      0x80000000U
+
+static bool CrashinfoMemStatsBounded(uint8_t *pool, uint32_t *stats)
+{
+    uint32_t hdr_size = *(volatile uint32_t *)(pool + 4);
+    if ((hdr_size == 0) || (hdr_size > CRASHINFO_MEM_POOL_MAX_BYTES)) {
+        return false;
+    }
+    uint8_t *first = pool + 284;
+    uint8_t *end = pool + hdr_size - CRASHINFO_MEM_NODE_SIZE;
+    /* node layout: freeList union(8) + preNode(4) + sizeAndFlag(4) = 16B */
+    if (first >= end) {
+        return false;
+    }
+    uint32_t used_size = 0, free_size = 0, used_nodes = 0, free_nodes = 0, max_free = 0;
+    uint8_t *node = first;
+    for (uint32_t step = 0; step < CRASHINFO_MEM_WALK_MAX_STEPS; step++) {
+        if (((UINTPTR)node < (UINTPTR)first) || ((UINTPTR)node >= (UINTPTR)end)) {
+            return false;
+        }
+        uint32_t size_and_flag = *(volatile uint32_t *)(node + 12);
+        uint32_t size = size_and_flag & ~CRASHINFO_MEM_SIZE_MASK;
+        if ((size < CRASHINFO_MEM_NODE_SIZE) || (size > hdr_size)) {
+            return false;
+        }
+        uint8_t *next = node + size;
+        if (next > end) {
+            return false;
+        }
+        if ((size_and_flag & CRASHINFO_MEM_USED_FLAG) != 0) {
+            used_size += size;
+            used_nodes++;
+        } else {
+            free_size += size;
+            free_nodes++;
+            if (size > max_free) {
+                max_free = size;
+            }
+        }
+        if (next == end) {
+            /* the end sentinel (NODE_SIZE, used) is counted by the kernel's
+             * walk too (its loop runs while end >= node) - match that so the
+             * numbers are bit-identical with LOS_MemInfoGet. */
+            used_size += CRASHINFO_MEM_NODE_SIZE;
+            used_nodes++;
+            stats[0] = used_size;
+            stats[1] = free_size;
+            stats[2] = max_free;
+            stats[3] = used_nodes;
+            stats[4] = free_nodes;
+            stats[5] = 0; /* usage water line: kernel MEM_TASK_STAT off in this build */
+            return true;
+        }
+        node = next;
+    }
+    return false; /* step limit hit: looped or torn list */
 }
 
 void crashinfo_save(exc_context_t *exc_buf_addr)
@@ -949,13 +1032,15 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
     }
     /*
      * header: |magic|version|group_cnt|group_size[]|data_len|.
-     * magic 和 data_len 在此处跳过不写（保持擦除态 0xFF），真实值在保存流程
-     * 末尾写入：NOR flash 编程只能 1→0，先预写 0 再覆盖的话最终读回永远是 0
-     * （本 bug 的实测症状：w[0]=0、w[13]=0，其余数据完好）。
+     * magic and data_len are skipped here (left erased at 0xFF); their real
+     * values are written at the end of the save flow. NOR flash programs
+     * only 1->0, so pre-writing 0 and overwriting it afterwards would read
+     * back as 0 forever (the actual symptom observed with this bug:
+     * w[0]=0, w[13]=0, remaining data intact).
      */
     uint32_t magic = CRASHINFO_MAGIC;
     uint32_t version = CRASHINFO_VERSION;
-    flash_save_offset += sizeof(magic); /* magic 字：占位跳过，最后写入 */
+    flash_save_offset += sizeof(magic); /* magic word: placeholder skip, written last */
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&version, sizeof(version));
     flash_save_offset += sizeof(version);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&crashinfo_group_cnt, sizeof(uint32_t));
@@ -965,8 +1050,8 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
     flash_save_offset += sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
     uint32_t data_len_offset = flash_save_offset;
     uint32_t data_len;
-    flash_save_offset += sizeof(uint32_t); /* data_len 字：占位跳过，最后回填 */
-    uint32_t data_start = flash_save_offset;   /* 数据区起始（绝对 flash 地址） */
+    flash_save_offset += sizeof(uint32_t); /* data_len word: placeholder skip, backfilled last */
+    uint32_t data_start = flash_save_offset;   /* data-region start (absolute flash address) */
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&task_name_len, sizeof(uint32_t));
     flash_save_offset += sizeof(uint32_t);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)task_name, task_name_len + 1);
@@ -987,25 +1072,19 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
     flash_save_offset += task_info_size;
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)cbarray_addr, cbarray_len);
     flash_save_offset += cbarray_len;
-    /* 死机时刻内存池快照：放在最后、flag 之前，采集失败则填 0，不影响前面已保存的现场 */
+    /* crash-time memory-pool snapshot: placed last, before the flag; filled
+     * with 0 on capture failure so the already-saved scene stays intact.
+     * Stats come from the bounded walk above - LOS_MemInfoGet() is not
+     * called in exception context (unbounded free-list walk, unsafe on
+     * heap-corruption crashes). */
     {
         uint32_t mem_status[CRASHINFO_MEM_STATUS_WORDS] = {0};
-        LOS_MEM_POOL_STATUS pool_info;
-        (void)memset_s(&pool_info, sizeof(pool_info), 0, sizeof(pool_info));
-        if (LOS_MemInfoGet(m_aucSysMem0, &pool_info) == 0) {
-            mem_status[0] = pool_info.uwTotalUsedSize;
-            mem_status[1] = pool_info.uwTotalFreeSize;
-            mem_status[2] = pool_info.uwMaxFreeNodeSize;
-            mem_status[3] = pool_info.uwUsedNodeNum;
-            mem_status[4] = pool_info.uwFreeNodeNum;
-#ifdef LOSCFG_MEM_TASK_STAT
-            mem_status[5] = pool_info.uwUsageWaterLine;
-#endif
-        }
+        (void)CrashinfoMemStatsBounded(m_aucSysMem0, mem_status);
         uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)mem_status, sizeof(mem_status));
         flash_save_offset += sizeof(mem_status);
     }
-    /* 数据区结束：计算长度并写 CRC + 尾标志，再回填 data_len 与 magic */
+    /* data-region end: compute the length, write CRC + tail flag, then
+     * backfill data_len and magic */
     data_len = flash_save_offset - data_start;
     uint16_t crc = CrashinfoFlashCrc(data_start, data_len);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&crc, sizeof(crc));

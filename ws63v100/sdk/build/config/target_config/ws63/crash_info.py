@@ -30,15 +30,16 @@ if len(path) >= 1:
 txt_path = "./crashinfo_bin.txt"
 ret = []
 
-# 崩溃分区记录头布局（与 exception_riscv.c 的 crashinfo_save 一致）：
-#   |4B magic("CRB1"=0x43524231, 最后写入作完成标志)|4B version|
-#   |4B group_cnt|group_cnt*4B group_size[]|4B data_len| 数据区 |
-#   数据区末尾：|2B crc16(CRC16-CCITT, init 0)|4B tail magic("1BRC"=0x31425243)|
+# Crash-partition record header layout (matches crashinfo_save in
+# exception_riscv.c):
+#   |4B magic("CRB1"=0x43524231, written LAST as the completion flag)|4B version|
+#   |4B group_cnt|group_cnt*4B group_size[]|4B data_len| data region |
+#   data-region tail: |2B crc16(CRC16-CCITT, init 0)|4B tail magic("1BRC"=0x31425243)|
 CRASH_MAGIC = 0x43524231
 CRASH_TAIL_MAGIC = 0x31425243
 CRASH_HEADER_SIZE = 56  # magic + version + group_cnt + group_size[10] + data_len
-LOS_TASK_CB_SIZE = 108  # sizeof(LosTaskCB), group_size[7] 缺失时的回落值
-MEM_STATUS_WORDS = 6    # 死机时刻内存池快照字数
+LOS_TASK_CB_SIZE = 108  # sizeof(LosTaskCB), fallback when group_size[7] is absent
+MEM_STATUS_WORDS = 6    # crash-time memory-pool snapshot words
 
 
 def exc_info_get_phase(phase):
@@ -73,7 +74,7 @@ def task_info_get_status(status):
 
 
 def crc16_ccitt(data):
-    """CRC16-CCITT (x16+x12+x5+1, init 0)，与固件侧 CrashinfoCrc16 逐位实现一致"""
+    """CRC16-CCITT (x16+x12+x5+1, init 0), bit-identical to the firmware-side CrashinfoCrc16"""
     crc = 0
     for byte in data:
         crc ^= byte << 8
@@ -122,7 +123,7 @@ if __name__ == "__main__":
         data_len = struct.unpack('<I', file.read(4))[0]
         write_file.write('data_len:' + str(data_len) + '\n')
 
-        # ---- 完整性校验：数据区 CRC16 + 尾标志 ----
+        # ---- Integrity check: data-region CRC16 + tail flag ----
         if data_len > 0:
             data_start = file.tell()
             region = file.read(data_len)
@@ -134,16 +135,17 @@ if __name__ == "__main__":
             else:
                 write_file.write(f"crc16 MISMATCH (calc 0x{calc_crc:04x}, stored 0x{stored_crc:04x}, "
                     f"tail {hex(tail_magic)}) - record may be torn or dirty\n")
-            file.seek(data_start)  # 回到数据区起点继续解析
+            file.seek(data_start)  # back to the data-region start and keep parsing
 
-        # ---- TASK NAME：以 name_len 字为准（group_size 全零的截断记录同样可解） ----
+        # ---- TASK NAME: trust name_len (truncated records with all-zero
+        # group_size parse the same way) ----
         task_name_len = struct.unpack('<I', file.read(4))[0]
         write_file.write('task_name:')
         if 0 < task_name_len < 256:
             name = struct.unpack(f'<{task_name_len}s', file.read(task_name_len))[0]
             write_file.write(name.decode('ascii', errors='replace'))
         write_file.write('\n')
-        file.seek(1, 1)  # 跳过 '\0'
+        file.seek(1, 1)  # skip the trailing '\0'
         # EXC INFO
         write_file.write('==== EXC INFO ====\n')
         exc_info_phase = struct.unpack('<H', file.read(2))[0]
@@ -255,16 +257,22 @@ if __name__ == "__main__":
         write_file.write('----              -------------       ---    --------   ------       ---------    ' +
             '---------      ----------   ----------   -----        ---------\n')
         ## WATERLINE INFO
-        # 正常记录长度在 group_size[4]；全零的截断记录(4KB溢出路径)长度未落盘，
-        # 回落到当前内核任务槽数 36 字（板上实测 waterline_len=144，与固件侧
-        # syserr 运行时向内核查询 OsTaskWaterLineArrayGet 的做法对应）
+        # A normal record keeps its length in group_size[4]; truncated records
+        # (4KB overflow path) with all-zero group_size carry no length on
+        # flash, so fall back to the live kernel task-slot count of 36 words
+        # (measured on board: waterline_len=144, matching the firmware-side
+        # syserr which queries OsTaskWaterLineArrayGet at runtime)
         wl_words = (group_size[4] // 4) if group_size[4] > 0 else 36
+        # Dirty-data guard: never read past EOF, and keep the per-task table
+        # loop below safe when it indexes waterline_group
+        wl_words = min(wl_words, max((len(data) - file.tell()) // 4, 0))
         waterline_group = []
         for i in range(wl_words):
             waterline = struct.unpack('<I', file.read(4))[0]
             waterline_group.append(waterline)
         ## TASK INFO
-        # group_size[7]=sizeof(LosTaskCB)；全零的截断记录回落到当前内核实测值
+        # group_size[7]=sizeof(LosTaskCB); truncated all-zero records fall back
+        # to the live kernel measured value
         task_info_size = group_size[7] if group_size[7] > 0 else LOS_TASK_CB_SIZE
         task_info_cnt = struct.unpack('<I', file.read(4))[0]
         task_info_total_size = group_size[6] // task_info_size
@@ -284,8 +292,9 @@ if __name__ == "__main__":
 
         task_info_addr = file.tell()
         task_info_index = 0
-        # 脏数据钳制：task_num 过大时 seek/read 会越过文件尾导致解析异常，
-        # 上限以实际文件剩余空间能容纳的条目数为准
+        # Dirty-data clamp: an oversized task_num makes seek/read run past the
+        # file end and break parsing; cap it by the number of entries the
+        # remaining file space can hold
         max_tasks = max((len(data) - task_info_addr) // max(task_info_size, 1), 0)
         task_num = min(task_num, max_tasks)
         for i in range(task_num):
@@ -322,7 +331,7 @@ if __name__ == "__main__":
             write_file.write(f"{str(task_info_priority)}".ljust(11))
             write_file.write(task_info_get_status(task_info_taskStatus).ljust(13))
             write_file.write(f"{hex(task_info_stackSize)}".ljust(13))
-            write_file.write(f"{hex(waterline_group[i])}".ljust(15))
+            write_file.write(f"{hex(waterline_group[i] if i < len(waterline_group) else 0)}".ljust(15))
             write_file.write(f"{hex(task_info_stackPointer)}".ljust(13))
             write_file.write(f"{hex(task_info_topOfStack)}".ljust(13))
 
@@ -331,7 +340,7 @@ if __name__ == "__main__":
             task_info_index += 1
             line_index = 0
 
-        # ---- MEM SNAPSHOT：位于 CB 数组之后（死机时刻内存池快照，6 个字） ----
+        # ---- MEM SNAPSHOT: right after the CB array (crash-time memory-pool snapshot, 6 words) ----
         if task_num > 0:
             mem_offset = task_info_addr + task_num * task_info_size
             file.seek(mem_offset, 0)
