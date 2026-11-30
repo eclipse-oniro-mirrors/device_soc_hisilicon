@@ -50,9 +50,6 @@ MODULES_TMP_PATH=${STAGE_PATH}/modules
 CONFIG_TMP_PATH=${STAGE_PATH}/config
 SDK_OUT_PATH=${STAGE_PATH}/out
 SYSROOT_PATH=${OHOS_OUTDIR}/sysroot
-ENV_SIZE=0x40000
-UBOOT_ENV_4GB_BIN=${CHIP_PATH}/bootloader/uboot_env_4GB.bin
-UBOOT_ENV_4GB_TXT=${CHIP_PATH}/bootloader/uboot_env_4GB.txt
 export SYSROOT_PATH
  
 rm -rf ${STAGE_PATH}
@@ -137,7 +134,3 @@ done
 for n in libot_aio libot_ai libot_ao libot_aenc libot_adec libot_acodec; do
     ln -sf libmpp_audio.so "${OUT_LIB_PATH}/${n}.so"
 done
-
-# copy uboot file
-mkenvimage -s $ENV_SIZE -o $UBOOT_ENV_4GB_BIN $UBOOT_ENV_4GB_TXT
-cp -rf ${CHIP_PATH}/bootloader/* ${OHOS_OUTDIR}

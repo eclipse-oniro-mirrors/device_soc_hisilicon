@@ -18,4 +18,4 @@
 | fip.bin | ARM Trusted Firmware-A（ATF）固件镜像包（FIP）。Hi3403V100 为 ARMv8-A 64 位架构，安全启动需集成 ATF；该镜像与 uImage 划分独立分区烧写 |
 | boot_image_4GB.bin | 4GB DDR 配置下的系统启动镜像（U-Boot），已按 fip.bin 与 uImage 独立分区的烧写方案适配 |
 
-当前仅提供 4GB DDR 配置的固件（配套环境变量文件 `bootloader/uboot_env_4GB.txt`）。fip.bin 与 uImage 的烧写分区划分依赖板级烧写配置，详见[开发板使用教程](https://gitcode.com/openharmony/device_board_hisilicon/blob/master/hispark_aifly/README_zh.md)的烧录说明章节。
+当前仅提供 4GB DDR 配置的固件（配套环境变量文件 `uboot_env_4GB.txt`）。上述 U-Boot 启动固件及环境变量文件存放于板级仓 `device_board_hisilicon` 的 `hispark_aifly/uboot/bootloader/` 目录。fip.bin 与 uImage 的烧写分区划分依赖板级烧写配置，详见[开发板使用教程](https://gitcode.com/openharmony/device_board_hisilicon/blob/master/hispark_aifly/README_zh.md)的烧录说明章节。
