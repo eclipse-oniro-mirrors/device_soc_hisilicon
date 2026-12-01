@@ -10,7 +10,7 @@
 
 ### 1.1 放置 Sensor 驱动源码
 
-源码放置在 `device/soc/hisilicon/hi3403v100/hardware/sensor/<sensor_dir>` 下，可参考同目录已有的 `omnivision_os08a20`、`hy_s0603` 工程。
+源码放置在 `device/board/hisilicon/hispark_aifly/sensor/<sensor_dir>` 下，可参考同目录已有的 `omnivision_os08a20`、`hy_s0603` 工程。构建时由 `build.sh` staged 到 out 下 `hardware/sensor/<sensor_dir>` 后编译。
 
 ![sensor源码目录](./figures/sensor_sample_dir.png)
 
@@ -38,7 +38,7 @@ $(TARGETLIB_SO):$(OBJS)
 for s in hy_s0603 omnivision_os08a20 <sensor_dir>; do
 ```
 
-> `<sensor_dir>`：Sensor 源码目录名（对应源码目录为 `hardware/sensor/<sensor_dir>`）。
+> `<sensor_dir>`：Sensor 源码目录名，对应 `device/board/hisilicon/hispark_aifly/sensor/<sensor_dir>`。
 > 注：下图截自旧目录结构下的 `out/obj/Makefile`，仅示意条目形式；新目录结构请按上述 `build.sh` 循环添加。
 
 ![out/obj/Makefile](./figures/sensor_build_entry.png)

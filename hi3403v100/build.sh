@@ -41,7 +41,8 @@ if [ ${COMPILER_DIR} != "" ];then
 fi
  
 CHIP_PATH=${OHOS_ROOT_PATH}/device/soc/hisilicon/hi3403v100
-BATCH_SIGN_KO_SCRIPT=${OHOS_ROOT_PATH}/device/board/hisilicon/hispark_aifly/kernel/batch_sign_ko.sh
+BOARD_PATH=${OHOS_ROOT_PATH}/device/board/hisilicon/hispark_aifly
+BATCH_SIGN_KO_SCRIPT=${BOARD_PATH}/kernel/batch_sign_ko.sh
 
 # hardware / modules / config 按发布包结构整体拷到 out 下编译，不改动源码树
 STAGE_PATH=${OHOS_OUTDIR}/sdk_linux/src_tmp
@@ -73,6 +74,9 @@ pushd "${MODULES_TMP_PATH}"
 make clean OHOS_LITE=y LLVM=1 CHIP="${CHIP}" SYSROOT_PATH="${SYSROOT_PATH}"
 make -j OHOS_LITE=y LLVM=1 CHIP="${CHIP}" SYSROOT_PATH="${SYSROOT_PATH}"
 popd
+
+# sensor 驱动随 board 仓提供，staged 到 SDK 结构后编译
+cp -rf ${BOARD_PATH}/sensor ${HARDWARE_TMP_PATH}/sensor
 
 # 传感器库（libsns_*.so）：相机初始化时由 cameradev ini 按 sensor_lib 路径 dlopen，
 # 必须在硬件库之后编出来并放进 hardware/lib。

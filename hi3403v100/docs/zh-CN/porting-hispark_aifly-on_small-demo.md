@@ -2,7 +2,7 @@
 
 ## 前言<a name="ZH-CN_TOPIC_0000002434316444"></a>
 
-> **目录结构说明**：本文写于仓库目录重构之前。文中的旧版 `sdk_linux/` 相关路径在重构后位于 `device/soc/hisilicon/hi3403v100/`：`sdk_linux/build.sh` → `build.sh`，`sdk_linux/BUILD.gn` → `BUILD.gn`，`sdk_linux/hardware` → `hardware`；`sdk_linux/smp/a55_linux/mpp/sample` 下的 Sensor 驱动已迁至 `hardware/sensor/`，MPP 样例（audio/hdmi）已从本仓移除。移植流程与设计不受影响。
+> **目录结构说明**：本文写于仓库目录重构之前。文中的旧版 `sdk_linux/` 相关路径在重构后位于 `device/soc/hisilicon/hi3403v100/`：`sdk_linux/build.sh` → `build.sh`，`sdk_linux/BUILD.gn` → `BUILD.gn`，`sdk_linux/hardware` → `hardware`；`sdk_linux/smp/a55_linux/mpp/sample` 下的 Sensor 驱动现已迁至 `device/board/hisilicon/hispark_aifly/sensor/`，构建时 staged 到 out 下 `hardware/sensor/`；MPP 样例（audio/hdmi）已从本仓移除。移植流程与设计不受影响。
 
 **概述<a name="section4537382116410"></a>**
 
