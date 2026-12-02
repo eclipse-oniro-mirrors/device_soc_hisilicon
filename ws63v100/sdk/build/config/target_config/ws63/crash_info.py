@@ -340,9 +340,32 @@ if __name__ == "__main__":
             task_info_index += 1
             line_index = 0
 
-        # ---- MEM SNAPSHOT: right after the CB array (crash-time memory-pool snapshot, 6 words) ----
-        if task_num > 0:
+        # ---- v2 slim task block + MEM SNAPSHOT ----
+        # v2 (version >= 2): the full CB array is replaced by a slim block
+        # |4B taskId|108B faulting-task CB| right after the task list, and
+        # the mem snapshot follows it. v1 records keep the array layout.
+        file.seek(task_info_addr + task_num * task_info_size, 0)
+        slim_id, = struct.unpack('<I', file.read(4))
+        if version >= 2 and slim_id != 0xFFFFFFFF:
+            slim = file.read(108)
+            (sp, status, prio, _flag, stack_size, top, tid, entry, _semcb,
+             _p1, _p2, _p3, _p4, _p5, _p6, _p7, _p8, _p9, _p10, _p11,
+             eventmask) = struct.unpack('<IHH' + 'I' * 19, slim[:84])
+            write_file.write('==== FAULTING TASK (v2 slim) ====\n')
+            name = ''.join(task_name_arr[tid]) if tid < len(task_name_arr) else ''
+            write_file.write(name.ljust(18))
+            write_file.write(f"{hex(entry)}".ljust(20))
+            write_file.write(f"{hex(tid)}".ljust(7))
+            write_file.write(f"{str(prio)}".ljust(11))
+            write_file.write(task_info_get_status(status).ljust(13))
+            write_file.write(f"{hex(stack_size)}".ljust(13))
+            wl = waterline_group[tid] if tid < len(waterline_group) else 0
+            write_file.write(f"{hex(wl)}".ljust(15) + '\n')
+            mem_offset = task_info_addr + task_num * task_info_size + 4 + 108
+        elif task_num > 0:
             mem_offset = task_info_addr + task_num * task_info_size
+        else:
+            mem_offset = 0
             file.seek(mem_offset, 0)
             mem_words = struct.unpack(f'<{MEM_STATUS_WORDS}I', file.read(MEM_STATUS_WORDS * 4))
             if mem_words[0] != 0xFFFFFFFF and mem_words[1] != 0xFFFFFFFF:

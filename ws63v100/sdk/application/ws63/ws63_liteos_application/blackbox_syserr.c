@@ -231,11 +231,12 @@ static bool ReadCrashHeader(uint32_t base, uint32_t part_size, uint32_t* offset,
         out->task_info_size = group_size[5];
     }
     if ((group_cnt > 7) && (group_size[7] != 0)) {
-        /* group_size[6] is the CB array TOTAL bytes; [7] is the per-CB
-         * element size (sizeof(LosTaskCB), written by crashinfo_save).
-         * task_cb_size is used as the per-slot stride, so it must take [7].
-         * [7]==0 (truncated table) falls back to BBOX_TASK_CB_SIZE below. */
-        out->task_cb_size = group_size[7];
+        /* v2 slim layout: the record carries |4B taskId|108B faulting-task
+         * CB| in place of the full array. task_cb_size holds that slim
+         * block length (group_size[7] + 4) - the mem snapshot written by
+         * crashinfo_save follows this block, so the parser's mem offset
+         * must be cb_offset + task_cb_size. */
+        out->task_cb_size = group_size[7] + sizeof(uint32_t);
     }
     if ((group_cnt > 8) && (group_size[8] != 0)) {
         out->mem_status_size = group_size[8];
@@ -463,60 +464,33 @@ static void ReadCrashTaskFields(uint32_t base, uint32_t part_size, uint32_t pos,
  * field is reported: a wrong size makes the probe fail and the block is
  * simply skipped, leaving the caller's placeholders in place.
  */
+/*
+ * v2 slim task block, written by crashinfo_save instead of the full
+ * LosTaskCB array: |4B taskId|108B faulting-task CB|. The CB is self
+ * identifying (its taskId must equal the faulting thrdPid), so layout
+ * probing is unnecessary. For interrupt-phase crashes the chip side
+ * writes an invalid id (0xFFFFFFFF) and no CB - the task fields stay at
+ * their placeholders and TaskName (captured separately by the chip side)
+ * still identifies the faulting scene.
+ */
 static void ReadCrashTaskCb(uint32_t base, uint32_t part_size, uint32_t cb_offset, syserr_info_t* out)
 {
-    uint32_t cb_size = out->task_cb_size;
-    uint32_t slot;
-    uint32_t pos;
     uint32_t id;
 
-    /*
-     * thrdPid semantics (kernel arch/riscv exception.h): task phase = task
-     * id, interrupt phase = interrupt number, init phase = 0xffffffff. Do
-     * the CB lookup only for task-phase exceptions; during interrupt-phase
-     * crashes (e.g. watchdog NMI) the number would address an unrelated
-     * task's CB slot and report wrong stack stats. TaskName, captured by
-     * the chip side, still identifies the real faulting scene.
-     */
+    if ((cb_offset == 0) || (cb_offset >= part_size)) {
+        return;
+    }
     if (out->phase != 1) {
         return;
     }
-    if ((out->task_num == 0) || (cb_offset >= part_size)) {
-        return;
-    }
-    if (cb_size == 0) {
-        cb_size = BBOX_TASK_CB_SIZE;
-    }
-    /* Verify the layout on a few slots before trusting the strides. */
-    for (slot = 0; (slot < out->task_num) && (slot < 6); slot++) {
-        if ((slot > (UINT32_MAX / cb_size)) || ((cb_offset + slot * cb_size) > (part_size - BBOX_TASK_CB_SIZE))) {
-            SYSERR_PRINT_INFO("task CB array truncated before slot %u\n", slot);
-            return;
-        }
-        if (!ReadCrashFlash(base, part_size, cb_offset + slot * cb_size + BBOX_TASK_CB_OFF_TASK_ID, &id, sizeof(id))) {
-            return;
-        }
-        if (id != slot) {
-            SYSERR_PRINT_INFO("task CB layout check failed: slot %u carries taskId %u, skip\n", slot, id);
-            return;
-        }
-    }
-
-    out->task_cb_bytes = out->task_num * cb_size;
-    /* The faulting task is addressable directly: index == taskId. */
-    if (out->thrd_pid >= out->task_num) {
-        SYSERR_PRINT_INFO("faulting taskId %u outside %u saved CB slots\n", out->thrd_pid, out->task_num);
-        return;
-    }
-    pos = cb_offset + out->thrd_pid * cb_size;
-    if (!ReadCrashFlash(base, part_size, pos + BBOX_TASK_CB_OFF_TASK_ID, &id, sizeof(id))) {
+    if (!ReadCrashFlash(base, part_size, cb_offset, &id, sizeof(id))) {
         return;
     }
     if (id != out->thrd_pid) {
-        SYSERR_PRINT_INFO("faulting taskId %u not found in CB slot %u (got %u)\n", out->thrd_pid, out->thrd_pid, id);
+        SYSERR_PRINT_INFO("slim CB taskId %u != faulting thrdPid %u, skip\n", id, out->thrd_pid);
         return;
     }
-    ReadCrashTaskFields(base, part_size, pos, out);
+    ReadCrashTaskFields(base, part_size, cb_offset + sizeof(uint32_t), out);
 }
 
 /*
@@ -591,10 +565,11 @@ static void ReadCrashTaskList(
 }
 
 /*
- * Crash-time mem pool snapshot: right after the LosTaskCB array
- * (written last by crashinfo_save). Locating it needs both cb_offset
- * and task_cb_bytes. On the 4KB overflow path cb_offset is 0, so
- * mem_valid stays false and the caller falls back to the runtime snapshot.
+ * Crash-time mem pool snapshot: located at cb_offset + task_cb_size,
+ * where task_cb_size is the v2 slim block length (group_size[7] + 4B:
+ * |taskId|faulting-task CB|) written by crashinfo_save. A zero offset or
+ * zero length means the block is absent (truncated table) - the caller
+ * falls back to the runtime snapshot.
  */
 /* Sane upper bound for any pool used/free value on this device; anything
  * larger is garbled or misaligned data, never a real snapshot. */
@@ -607,10 +582,12 @@ static void ReadCrashMemSnapshot(uint32_t base, uint32_t part_size, uint32_t cb_
     uint32_t mi;
     bool ok = true;
 
-    if ((cb_offset == 0) || (out->task_cb_bytes == 0)) {
+    if ((cb_offset == 0) || (out->task_cb_size == 0)) {
         return;
     }
-    mem_offset = cb_offset + out->task_cb_bytes;
+    /* task_cb_size = slim block length (4B id + 108B CB) written by the
+     * chip side - the snapshot starts right after it. */
+    mem_offset = cb_offset + out->task_cb_size;
     words = out->mem_status_size / sizeof(uint32_t);
     if (words > BBOX_CRASH_MEM_WORDS) {
         words = BBOX_CRASH_MEM_WORDS;
