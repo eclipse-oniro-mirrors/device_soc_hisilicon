@@ -36,8 +36,8 @@ ret = []
 #   version -- then group_cnt and the group_size table, then data_len
 #   data region -- followed by the CRC16-CCITT checksum (init value 0)
 #   and the tail magic 1BRC 0x31425243
-CRASH_MAGIC = 0x43524231
-CRASH_TAIL_MAGIC = 0x31425243
+SIG_S = 0x43524231
+SIG_E = 0x31425243
 LOS_TASK_CB_SIZE = 108  # sizeof(LosTaskCB), fallback when group_size[7] is absent
 MEM_STATUS_WORDS = 6    # crash-time memory-pool snapshot words
 
@@ -105,7 +105,7 @@ if __name__ == "__main__":
     with open(format_path,'w') as write_file:
         # ---- header: magic / version / group_cnt / group_size[] / data_len ----
         magic = struct.unpack('<I', file.read(4))[0]
-        if magic != CRASH_MAGIC:
+        if magic != SIG_S:
             print(f"no valid crash record (magic={hex(magic)}), partition may be empty or cleared")
             sys.exit(1)
         version = struct.unpack('<I', file.read(4))[0]
@@ -130,7 +130,7 @@ if __name__ == "__main__":
             stored_crc = struct.unpack('<H', file.read(2))[0]
             tail_magic = struct.unpack('<I', file.read(4))[0]
             calc_crc = crc16_ccitt(region)
-            if (tail_magic == CRASH_TAIL_MAGIC) and (calc_crc == stored_crc):
+            if (tail_magic == SIG_E) and (calc_crc == stored_crc):
                 write_file.write(f"crc16:0x{stored_crc:04x} verified OK\n")
             else:
                 write_file.write(f"crc16 MISMATCH (calc 0x{calc_crc:04x}, stored 0x{stored_crc:04x}, ")

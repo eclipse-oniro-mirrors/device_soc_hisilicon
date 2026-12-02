@@ -25,6 +25,7 @@
 #include "debug_print.h"
 #include "littlefs_adapt.h"
 #include "non_os_reboot.h"
+#include "preserve.h"
 #include "securec.h"
 #include "syserr.h"
 
@@ -304,6 +305,112 @@ static void SaveFaultLog(const struct ErrorInfo* errInfo)
     SaveCallBack(FAULT_LOG_PATH);
 }
 
+/*
+ * mcause based event mapping, aligned with hi3861v100 GetEvent()/GetErrorDesc()
+ * (eid based). RISC-V mcause: bit31 set = interrupt, low bits = code.
+ * Codes follow IRQ_ID_* in middleware/chips/ws63/exception/exception.h.
+ */
+static const char* GetEventByMcause(uint32_t mcause)
+{
+    if ((mcause & BBOX_MCAUSE_IRQ_FLAG) != 0) {
+        if ((mcause & BBOX_MCAUSE_CODE_MASK) == BBOX_MCAUSE_NMI_CODE) {
+            return EVENT_SYS_WATCHDOG;
+        }
+        return EVENT_PANIC;
+    }
+    return EVENT_PANIC;
+}
+
+/*
+ * hi3861v100 maps reset causes (eid) to SYSREBOOT / POWEROFF / SYSWATCHDOG.
+ * The ws63 crash partition carries no reset cause, so use this boot's cause
+ * to fill the event when the partition holds no valid exception type.
+ * Returns NULL to keep the mcause-based verdict.
+ */
+static const char* GetEventByBootCause(uint32_t cause)
+{
+    switch (cause) {
+        case REBOOT_CAUSE_POWER_ON:
+            return EVENT_POWEROFF;
+        case REBOOT_CAUSE_APPLICATION_SYSRESETREQ:
+            return EVENT_SYSREBOOT;
+        case REBOOT_CAUSE_APPLICATION_WATCHDOG:
+        case REBOOT_CAUSE_APPLICATION_WDT_FRST:
+        case REBOOT_CAUSE_APPLICATION_CHIP_WDT:
+            return EVENT_SYS_WATCHDOG;
+        default:
+            return NULL;
+    }
+}
+
+/*
+ * Reset cause recorded for the CURRENT boot.
+ *
+ * reboot_get_reset_reason() returns hal_reboot.c::g_reset_cause, which is only
+ * ever assigned by system_boot_status_init(). That function is reached solely
+ * from show_reboot_info(), and nothing in this SDK calls it, so g_reset_cause
+ * stays at REBOOT_CAUSE_UNKNOWN (0x0) on every boot - confirmed on board: the
+ * log printed "bootCause: 0x0 (OTHER)" while the chip itself reported
+ * "Reboot core:2 cause 0x2004".
+ *
+ * The crash path does persist the cause before resetting:
+ * cpu_utils_reset_chip_with_log() -> cpu_utils_set_system_status_by_cause()
+ * -> set_cpu_utils_reset_cause(), stored in the preserved (non power-off) RAM
+ * block that survives the reset. Read that first, and fall back to the HAL
+ * accessor for the rare boot where the preserved block holds no cause.
+ */
+static uint32_t GetBootCause(void)
+{
+    uint32_t cause = (uint32_t)get_cpu_utils_reset_cause();
+
+    if (cause == (uint32_t)REBOOT_CAUSE_UNKNOWN) {
+        cause = (uint32_t)reboot_get_reset_reason();
+    }
+    return cause;
+}
+
+/*
+ * Fixed error description strings, matching hi3861v100 GetErrorDesc() output.
+ * ws63 has no eid reset-cause system, so map the exception scene and the boot
+ * cause to the same set of strings:
+ *   - non-NMI exception: phase Irq/Exc -> "fault in interrupt", else
+ *     "fault in task"
+ *   - NMI/watchdog: phase Irq/Exc -> "watch dog fault in interrupt", else
+ *     "watch dog fault in task"
+ *   - empty scene (no exception trace): bootCause=POWER_ON ->
+ *     "Power down or hard reboot", SYSRESETREQ -> "soft reboot", watchdog
+ *     class (APP_WATCHDOG / WDT_FRST / CHIP_WDT) -> "watch dog fault in task"
+ */
+static const char* GetErrorDescFixed(const syserr_info_t* info)
+{
+    uint32_t mcause = info->mcause;
+    bool in_isr = (info->phase == 2) || (info->phase == 3);
+    bool empty_scene = (info->type == 0) && (mcause == 0) && (info->backtrace_cnt == 0) && (info->task_name[0] == '\0');
+    uint32_t boot_cause;
+
+    if (empty_scene) {
+        boot_cause = GetBootCause();
+        switch (boot_cause) {
+            case REBOOT_CAUSE_POWER_ON:
+                return "Power down or hard reboot";
+            case REBOOT_CAUSE_APPLICATION_SYSRESETREQ:
+                return "soft reboot";
+            case REBOOT_CAUSE_APPLICATION_WATCHDOG:
+            case REBOOT_CAUSE_APPLICATION_WDT_FRST:
+            case REBOOT_CAUSE_APPLICATION_CHIP_WDT:
+                return "watch dog fault in task";
+            default:
+                break;
+        }
+    }
+    if ((mcause & BBOX_MCAUSE_IRQ_FLAG) != 0) {
+        if ((mcause & BBOX_MCAUSE_CODE_MASK) == BBOX_MCAUSE_NMI_CODE) {
+            return in_isr ? "watch dog fault in interrupt" : "watch dog fault in task";
+        }
+    }
+    return in_isr ? "fault in interrupt" : "fault in task";
+}
+
 int FullWriteFile(const char* filePath, const char* buf, unsigned int bufSize, int isAppend)
 {
     int fd;
@@ -385,6 +492,8 @@ void SystemModuleReset(struct ErrorInfo* info)
 
 int SystemModuleGetLastLogInfo(struct ErrorInfo* info)
 {
+    const char* event;
+
     if (info == NULL) {
         BBOX_DEBUG_ERR("info: %p!\r\n", info);
         return -1;
@@ -395,14 +504,30 @@ int SystemModuleGetLastLogInfo(struct ErrorInfo* info)
         return -1;
     }
 
+    event = GetEventByMcause(g_syserr.mcause);
+    /*
+     * No exception scene in the partition (no task name, no backtrace,
+     * type/mcause both 0): fill the SYSREBOOT / POWEROFF / SYSWATCHDOG
+     * event from this boot's cause; otherwise keep the mcause verdict so
+     * a real crash is not misreported as a normal reboot.
+     */
+    if ((g_syserr.type == 0) && (g_syserr.mcause == 0) &&
+        (g_syserr.backtrace_cnt == 0) && (g_syserr.task_name[0] == '\0')) {
+        const char* boot_event = GetEventByBootCause(GetBootCause());
+        if (boot_event != NULL) {
+            event = boot_event;
+        }
+    }
+
     (void)memset_s(info, sizeof(*info), 0, sizeof(*info));
-    if (strncpy_s(info->event, sizeof(info->event), g_syserr.event, sizeof(info->event) - 1) != EOK) {
+    if (strncpy_s(info->event, sizeof(info->event), event, sizeof(info->event) - 1) != EOK) {
         BBOX_DEBUG_ERR("strncpy_s event failed!\r\n");
     }
     if (strncpy_s(info->module, sizeof(info->module), MODULE_SYSTEM, sizeof(info->module) - 1) != EOK) {
         BBOX_DEBUG_ERR("strncpy_s module failed!\r\n");
     }
-    if (strncpy_s(info->errorDesc, sizeof(info->errorDesc), g_syserr.error_desc, sizeof(info->errorDesc) - 1) != EOK) {
+    if (strncpy_s(info->errorDesc, sizeof(info->errorDesc), GetErrorDescFixed(&g_syserr),
+        sizeof(info->errorDesc) - 1) != EOK) {
         BBOX_DEBUG_ERR("strncpy_s errorDesc failed!\r\n");
     }
 
@@ -433,3 +558,4 @@ int SystemModuleSaveLastLog(const char* logDir, struct ErrorInfo* info)
     BBOX_DEBUG_INFO("fault log saved, crash flag cleared\r\n");
     return 0;
 }
+

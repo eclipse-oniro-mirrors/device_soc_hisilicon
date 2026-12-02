@@ -12,31 +12,28 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Description: ws63 blackbox implementation file, merged from the former
- *              syserr.c / syserr_proto.h / blackbox_shell.c per review
- *              feedback ("adapter impl at the app root, the rest merged
- *              into one file with a macro"), mirroring the flat hi3861v100
- *              layout. Sections:
- *              1. chip-side prototypes (crashinfo/kernel symbols, with the
- *                 XTS-variant inline fallbacks) and the syserr core: reads
- *                 the crash scene from the crash partition, validates the
- *                 chip-side flag, parses structured fields, and maps event /
- *                 error description / reset cause. Always built - the fault
- *                 log transfer is production capability, same as 3861.
- *              2. debug shell (crash/log/clear/raw/dump commands) at the
- *                 bottom, compiled only with BBOX_SHELL_ENABLE (default
- *                 off; it owns the UART0 RX callback, mutually exclusive
- *                 with AT input - 3861 reads logs over AT instead).
+ * Description: ws63 blackbox crash-partition parse layer (production,
+ *              always compiled; the debug shell lives in
+ *              test/blackbox_shell.c, compiled only with
+ *              BBOX_SHELL_ENABLE, default off).
+ *              Sections:
+ *              1. chip-side prototypes (crashinfo/kernel symbols,
+ *                 with the XTS-variant inline fallbacks) and the
+ *                 syserr core: reads the crash scene from the crash
+ *                 partition, validates the chip-side flag, parses
+ *                 structured fields, and maps event / error
+ *                 description / reset cause (syserr_get /
+ *                 syserr_clr).
+ *
+ * The former shell part moved to test/blackbox_shell.c per
+ * RM018 restructure.
  */
 
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "blackbox.h"
 #include "debug_print.h"
-#include "non_os_reboot.h"
 #include "partition.h"
-#include "preserve.h"
 #include "securec.h"
 #include "sfc.h"
 
@@ -135,7 +132,7 @@ static uint16_t SyserrCrc16(uint16_t crc, const uint8_t* buf, uint32_t len)
 
 /*
  * Verify the CRC16 the chip side stored right after the data region
- * (|...data...|crc16(2B)|tail magic(4B)|). Reads the region back in 64B
+ * (|...data...|crc16(2B)|sig_e(4B)|). Reads the region back in 64B
  * chunks so no big buffer is needed. A mismatch means the record is torn or
  * dirty - reject it instead of parsing garbage.
  */
@@ -158,7 +155,7 @@ static bool VerifyCrashCrc(uint32_t base, uint32_t part_size, uint32_t data_off,
         crc = SyserrCrc16(crc, buf, chunk);
         pos += chunk;
     }
-    /* stored crc sits at the end of the data region, before the tail magic */
+    /* stored crc sits at the end of the data region, before the sig_e */
     if (!ReadCrashFlash(base, part_size, data_off + data_len, &stored, sizeof(stored))) {
         return false;
     }
@@ -170,12 +167,13 @@ static bool VerifyCrashCrc(uint32_t base, uint32_t part_size, uint32_t data_off,
 }
 
 /*
- * Read and validate the crash record header: magic, version, group_cnt, the
+ * Read and validate the crash record header: sig_s, version, group_cnt, the
  * group_size[] table and data_len, then extract the block lengths the chip
  * side publishes in that table:
  *   group_size[4] = water line array bytes   (uint32 words)
  *   group_size[5] = task list block bytes
- *   group_size[6] = LosTaskCB array bytes
+ *   group_size[6] = LosTaskCB array bytes (TOTAL, not per-slot)
+ *   group_size[7] = single LosTaskCB bytes (per-slot stride)
  *   group_size[8] = mem pool snapshot bytes
  * Only trust a non zero entry: on the 4KB overflow path the whole table is
  * zeros and the runtime kernel value is used instead.
@@ -184,7 +182,7 @@ static bool ReadCrashHeader(uint32_t base, uint32_t part_size, uint32_t* offset,
 {
     uint32_t group_cnt;
     uint32_t group_size[BBOX_CRASH_GROUP_CNT];
-    uint32_t magic;
+    uint32_t sig_s;
     uint32_t version;
     uint32_t data_len;
 
@@ -193,13 +191,13 @@ static bool ReadCrashHeader(uint32_t base, uint32_t part_size, uint32_t* offset,
      *   |4B magic("CRB1", written LAST as the completion flag)|4B version|
      *   |4B group_cnt|group_cnt*4B group_size[]|4B data_len| data region ...
      *   |4B task_name_len|task_name_len+1 bytes task name|ExcInfo|ExcContext|...
-     * magic was already validated by crashinfo_status_get(); re-read as self check.
+     * sig_s was already validated by crashinfo_status_get(); re-read as self check.
      */
-    if (!ReadCrashFlash(base, part_size, *offset, &magic, sizeof(magic))) {
+    if (!ReadCrashFlash(base, part_size, *offset, &sig_s, sizeof(sig_s))) {
         return false;
     }
-    if (magic != BBOX_CRASH_FLAG) {
-        SYSERR_PRINT_ERR("bad crash magic: 0x%x\n", magic);
+    if (sig_s != BBOX_CRASH_SIG_S) {
+        SYSERR_PRINT_ERR("bad crash magic: 0x%x\n", sig_s);
         return false;
     }
     *offset += sizeof(uint32_t);
@@ -232,8 +230,12 @@ static bool ReadCrashHeader(uint32_t base, uint32_t part_size, uint32_t* offset,
     if ((group_cnt > 5) && (group_size[5] != 0)) {
         out->task_info_size = group_size[5];
     }
-    if ((group_cnt > 6) && (group_size[6] != 0)) {
-        out->task_cb_size = group_size[6];
+    if ((group_cnt > 7) && (group_size[7] != 0)) {
+        /* group_size[6] is the CB array TOTAL bytes; [7] is the per-CB
+         * element size (sizeof(LosTaskCB), written by crashinfo_save).
+         * task_cb_size is used as the per-slot stride, so it must take [7].
+         * [7]==0 (truncated table) falls back to BBOX_TASK_CB_SIZE below. */
+        out->task_cb_size = group_size[7];
     }
     if ((group_cnt > 8) && (group_size[8] != 0)) {
         out->mem_status_size = group_size[8];
@@ -740,169 +742,8 @@ static bool ReadMemPoolStatus(bbox_mem_pool_status_t* status)
     return true;
 }
 
-const char* syserr_phase_name(uint16_t phase)
-{
-    switch (phase) {
-        case 0:
-            return "Init";
-        case 1:
-            return "Task";
-        case 2:
-            return "Irq";
-        case 3:
-            return "Exc";
-        default:
-            return "Unknown";
-    }
-}
-
-/*
- * mcause based event mapping, aligned with hi3861v100 GetEvent()/GetErrorDesc()
- * (eid based). RISC-V mcause: bit31 set = interrupt, low bits = code.
- * Codes follow IRQ_ID_* in middleware/chips/ws63/exception/exception.h.
- */
-static const char* GetEventByMcause(uint32_t mcause)
-{
-    if ((mcause & BBOX_MCAUSE_IRQ_FLAG) != 0) {
-        if ((mcause & BBOX_MCAUSE_CODE_MASK) == BBOX_MCAUSE_NMI_CODE) {
-            return EVENT_SYS_WATCHDOG;
-        }
-        return EVENT_PANIC;
-    }
-    return EVENT_PANIC;
-}
-
-/*
- * hi3861v100 maps reset causes (eid) to SYSREBOOT / POWEROFF / SYSWATCHDOG.
- * The ws63 crash partition carries no reset cause, so use this boot's cause
- * to fill the event when the partition holds no valid exception type.
- * Returns NULL to keep the mcause-based verdict.
- */
-static const char* GetEventByBootCause(uint32_t cause)
-{
-    switch (cause) {
-        case REBOOT_CAUSE_POWER_ON:
-            return EVENT_POWEROFF;
-        case REBOOT_CAUSE_APPLICATION_SYSRESETREQ:
-            return EVENT_SYSREBOOT;
-        case REBOOT_CAUSE_APPLICATION_WATCHDOG:
-        case REBOOT_CAUSE_APPLICATION_WDT_FRST:
-        case REBOOT_CAUSE_APPLICATION_CHIP_WDT:
-            return EVENT_SYS_WATCHDOG;
-        default:
-            return NULL;
-    }
-}
-
-/*
- * Reset cause recorded for the CURRENT boot.
- *
- * reboot_get_reset_reason() returns hal_reboot.c::g_reset_cause, which is only
- * ever assigned by system_boot_status_init(). That function is reached solely
- * from show_reboot_info(), and nothing in this SDK calls it, so g_reset_cause
- * stays at REBOOT_CAUSE_UNKNOWN (0x0) on every boot - confirmed on board: the
- * log printed "bootCause: 0x0 (OTHER)" while the chip itself reported
- * "Reboot core:2 cause 0x2004".
- *
- * The crash path does persist the cause before resetting:
- * cpu_utils_reset_chip_with_log() -> cpu_utils_set_system_status_by_cause()
- * -> set_cpu_utils_reset_cause(), stored in the preserved (non power-off) RAM
- * block that survives the reset. Read that first, and fall back to the HAL
- * accessor for the rare boot where the preserved block holds no cause.
- */
-static uint32_t GetBootCause(void)
-{
-    uint32_t cause = (uint32_t)get_cpu_utils_reset_cause();
-
-    if (cause == (uint32_t)REBOOT_CAUSE_UNKNOWN) {
-        cause = (uint32_t)reboot_get_reset_reason();
-    }
-    return cause;
-}
-
-static const char* GetRebootCauseName(uint32_t cause)
-{
-    switch (cause) {
-        case REBOOT_CAUSE_POWER_ON:
-            return "POWER_ON";
-        case REBOOT_CAUSE_APPLICATION_SYSRESETREQ:
-            return "APP_SYSRESETREQ";
-        case REBOOT_CAUSE_APPLICATION_WATCHDOG:
-            return "APP_WATCHDOG";
-        case REBOOT_CAUSE_APPLICATION_PANIC:
-            return "APP_PANIC";
-        case REBOOT_CAUSE_APPLICATION_HARDFAULT:
-            return "APP_HARDFAULT";
-        case REBOOT_CAUSE_APPLICATION_NNMIFAULT:
-            return "APP_NNMIFAULT";
-        case REBOOT_CAUSE_APPLICATION_UNKNOWN_ISR:
-            return "APP_UNKNOWN_ISR";
-        case REBOOT_CAUSE_APPLICATION_WDT_FRST:
-            return "APP_WDT_FORCE";
-        case REBOOT_CAUSE_APPLICATION_CHIP_WDT:
-            return "APP_CHIP_WDT";
-        case REBOOT_CAUSE_APPLICATION_XIP_CTRL:
-            return "APP_XIP_CTRL";
-        case REBOOT_CAUSE_APPLICATION_XIP_CACHE:
-            return "APP_XIP_CACHE";
-        case REBOOT_CAUSE_APPLICATION_MDMA:
-            return "APP_MDMA";
-        case REBOOT_CAUSE_APPLICATION_SMDMA:
-            return "APP_SMDMA";
-        case REBOOT_CAUSE_UPG_COMPLETION:
-            return "UPG_COMPLETION";
-        case REBOOT_CAUSE_APPLICATION_RPC_TIMEOUT:
-            return "APP_RPC_TIMEOUT";
-        default:
-            return "OTHER";
-    }
-}
-
-/*
- * Fixed error description strings, matching hi3861v100 GetErrorDesc() output.
- * ws63 has no eid reset-cause system, so map the exception scene and the boot
- * cause to the same set of strings:
- *   - non-NMI exception: phase Irq/Exc -> "fault in interrupt", else
- *     "fault in task"
- *   - NMI/watchdog: phase Irq/Exc -> "watch dog fault in interrupt", else
- *     "watch dog fault in task"
- *   - empty scene (no exception trace): bootCause=POWER_ON ->
- *     "Power down or hard reboot", SYSRESETREQ -> "soft reboot", watchdog
- *     class (APP_WATCHDOG / WDT_FRST / CHIP_WDT) -> "watch dog fault in task"
- */
-static const char* GetErrorDescFixed(const syserr_info_t* info)
-{
-    uint32_t mcause = info->mcause;
-    bool in_isr = (info->phase == 2) || (info->phase == 3);
-    bool empty_scene = (info->type == 0) && (mcause == 0) && (info->backtrace_cnt == 0) && (info->task_name[0] == '\0');
-    uint32_t boot_cause;
-
-    if (empty_scene) {
-        boot_cause = GetBootCause();
-        switch (boot_cause) {
-            case REBOOT_CAUSE_POWER_ON:
-                return "Power down or hard reboot";
-            case REBOOT_CAUSE_APPLICATION_SYSRESETREQ:
-                return "soft reboot";
-            case REBOOT_CAUSE_APPLICATION_WATCHDOG:
-            case REBOOT_CAUSE_APPLICATION_WDT_FRST:
-            case REBOOT_CAUSE_APPLICATION_CHIP_WDT:
-                return "watch dog fault in task";
-            default:
-                break;
-        }
-    }
-    if ((mcause & BBOX_MCAUSE_IRQ_FLAG) != 0) {
-        if ((mcause & BBOX_MCAUSE_CODE_MASK) == BBOX_MCAUSE_NMI_CODE) {
-            return in_isr ? "watch dog fault in interrupt" : "watch dog fault in task";
-        }
-    }
-    return in_isr ? "fault in interrupt" : "fault in task";
-}
-
 int32_t syserr_get(syserr_info_t* info)
 {
-    const char* event;
 
     if (info == NULL) {
         return -1;
@@ -910,24 +751,6 @@ int32_t syserr_get(syserr_info_t* info)
     if (ReadCrashInfo(info) != 0) {
         return -1;
     }
-
-    event = GetEventByMcause(info->mcause);
-    /*
-     * No exception scene in the partition (no task name, no backtrace,
-     * type/mcause both 0): fill the SYSREBOOT / POWEROFF / SYSWATCHDOG
-     * event from this boot's cause; otherwise keep the mcause verdict so
-     * a real crash is not misreported as a normal reboot.
-     */
-    if ((info->type == 0) && (info->mcause == 0) && (info->backtrace_cnt == 0) && (info->task_name[0] == '\0')) {
-        const char* boot_event = GetEventByBootCause(GetBootCause());
-        if (boot_event != NULL) {
-            event = boot_event;
-        }
-    }
-    info->event = event;
-    info->error_desc = GetErrorDescFixed(info);
-    info->reboot_cause = GetBootCause();
-    info->reboot_cause_name = GetRebootCauseName(info->reboot_cause);
 
     /* mem fallback: post-reboot runtime snapshot when no crash-time one. */
     if (!info->mem_valid) {
@@ -963,314 +786,3 @@ void syserr_clr(void)
     crashinfo_clr();
 }
 
-/*
- * blackbox debug shell (optional component, not compiled by default).
- *
- * Purpose: exercise the crash-log pipeline on the debug UART during
- * development/verification. Commands take no arguments:
- *   ? | help  print command help
- *   crash    write to an illegal address, triggering a store access fault
- *   log      read and print the whole /kernel_fault.log (read-only, the
- *            file is kept)
- *   clear    delete /kernel_fault.log and clear the crash-partition flag
- *            (debug only, restores a clean scene)
- *   raw      print the first 16 words of the crash partition (shows the
- *            actual magic/data_len content)
- *   dump     invoke the kernel-side crashinfo_dump() to parse the partition
- *
- * Enabling: add BBOX_SHELL_ENABLE to PRIVATE_DEFINES in CMakeLists.
- * Note: the shell registers an RX callback on the debug UART (UART0) and
- * overrides the existing one, which is mutually exclusive with AT command
- * input on the same port. Keep this component disabled for production/
- * release builds and read logs over the AT channel instead - see how
- * hi3861v100 does it (AT+HIDUMPER, components/at/src/hidumper_adapter_impl.c);
- * 3861 has no serial shell.
- */
-
-#ifdef BBOX_SHELL_ENABLE
-
-#include <fcntl.h>
-#include <stdlib.h>
-#include <string.h>
-
-#include "blackbox_adapter.h"
-#include "cmsis_os2.h"
-#include "exception.h"
-#include "littlefs_adapt.h"
-#include "ohos_init.h"
-#include "uart.h"
-
-#define BBOX_SHELL_LINE_MAX       32
-#define BBOX_SHELL_RX_BUF_SIZE    64
-#define BBOX_SHELL_POLL_MS        20
-#define BBOX_SHELL_PRINT_CHUNK    128
-
-/* osDelay counts in ticks: convert milliseconds using the current tick
- * frequency (same approach as the framework's WaitForLogRootDir), without
- * assuming a fixed 100 Hz tick rate */
-#define BBOX_MS_TO_TICKS(ms)      (((uint32_t)(ms) * osKernelGetTickFreq()) / 1000U)
-
-static volatile uint8_t g_bbox_rx_buf[BBOX_SHELL_RX_BUF_SIZE];
-static volatile uint32_t g_bbox_rx_head;
-static volatile uint32_t g_bbox_rx_tail;
-static char g_bbox_line[BBOX_SHELL_LINE_MAX];
-static uint32_t g_bbox_line_len;
-
-static void BBoxShellRxCallback(const void *buffer, uint16_t length, bool error)
-{
-    const uint8_t *data = (const uint8_t *)buffer;
-    uint16_t i;
-
-    if ((data == NULL) || error) {
-        return;
-    }
-    for (i = 0; i < length; i++) {
-        uint32_t next = (g_bbox_rx_head + 1) % BBOX_SHELL_RX_BUF_SIZE;
-        if (next != g_bbox_rx_tail) {
-            g_bbox_rx_buf[g_bbox_rx_head] = data[i];
-            g_bbox_rx_head = next;
-        }
-        /* local echo so typed input is visible */
-        (void)uapi_uart_write(SW_DEBUG_UART_BUS, &data[i], 1, 0);
-    }
-}
-
-static void BBoxShellHelp(void)
-{
-    PRINT("\r\nbbox shell commands:\r\n"
-          "  ? | help : show this help\r\n"
-          "  crash    : trigger a store fault to verify crash log saving\r\n"
-          "  log      : dump crash log to uart (read-only, file is kept)\r\n"
-          "  clear    : delete crash log file and clear the crash flag (debug)\r\n"
-          "  raw      : print first 16 words of the crash partition\r\n"
-          "  dump     : kernel-side crashinfo_dump() of the crash partition\r\n");
-}
-
-/* Diagnostics: dump the first 16 words of the crash partition to show the
- * actual magic/data_len content */
-static void BBoxShellDumpRaw(void)
-{
-    partition_information_t part = {0};
-    uint32_t words[16] = {0};
-    uint32_t i;
-
-    if (uapi_partition_get_info(PARTITION_CRASH_INFO, &part) != ERRCODE_SUCC) {
-        PRINT("bbox: raw: partition get failed\r\n");
-        return;
-    }
-    PRINT("bbox: raw: crash part addr 0x%x size 0x%x\r\n",
-        part.part_info.addr_info.addr, part.part_info.addr_info.size);
-    if (uapi_sfc_reg_read(part.part_info.addr_info.addr, (uint8_t *)words, sizeof(words)) != ERRCODE_SUCC) {
-        PRINT("bbox: raw: flash read failed\r\n");
-        return;
-    }
-    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-        PRINT("bbox: raw: w[%u] = 0x%08x\r\n", i, words[i]);
-    }
-}
-
-static void BBoxShellCrash(void)
-{
-    PRINT("bbox: trigger store fault now\r\n");
-    (void)osDelay(BBOX_MS_TO_TICKS(200)); /* 200ms: let the UART output drain */
-    *(volatile unsigned int *)(unsigned long)0x10 = 0x12345678;
-}
-
-/*
- * Read-only print of /kernel_fault.log, mirroring hi3861 DumpFaultLog:
- * read without deleting - the file stays until the next crash overwrites
- * it. Transfer dedup is guaranteed by the crash-partition flag, not by
- * deleting the file.
- */
-static void BBoxShellDumpLog(void)
-{
-    const char *path = GetFaultLogPath();
-    char *buf = NULL;
-    unsigned int size = 0;
-    unsigned int total = 0;
-    unsigned int offset;
-    int fd;
-    int ret;
-
-    if ((path == NULL) || (fs_adapt_stat(path, &size) != 0) || (size == 0)) {
-        PRINT("bbox: no crash log found\r\n");
-        return;
-    }
-    PRINT("bbox: crash log size %u bytes\r\n", size);
-    buf = (char *)malloc(size + 1);
-    if (buf == NULL) {
-        PRINT("bbox: malloc %u bytes failed\r\n", size);
-        return;
-    }
-    fd = fs_adapt_open(path, O_RDONLY);
-    if (fd < 0) {
-        PRINT("bbox: open %s failed\r\n", path);
-        free(buf);
-        return;
-    }
-    while (total < size) {
-        ret = fs_adapt_read(fd, buf + total, size - total);
-        if (ret <= 0) {
-            break;
-        }
-        total += (unsigned int)ret;
-    }
-    (void)fs_adapt_close(fd);
-    buf[total] = '\0';
-
-    if (total == 0) {
-        PRINT("bbox: read crash log failed\r\n");
-    } else {
-        PRINT("===== crash log begin =====\r\n");
-        for (offset = 0; offset < total; offset += BBOX_SHELL_PRINT_CHUNK) {
-            unsigned int chunk = total - offset;
-            if (chunk > BBOX_SHELL_PRINT_CHUNK) {
-                chunk = BBOX_SHELL_PRINT_CHUNK;
-            }
-            (void)uapi_uart_write(SW_DEBUG_UART_BUS, (const uint8_t *)buf + offset, chunk, 0);
-        }
-        PRINT("\r\n===== crash log end =====\r\n");
-    }
-    free(buf);
-}
-
-/*
- * Clean up the scene (debug only): delete /kernel_fault.log and clear the
- * crash-partition flag, restoring the pristine state so the full
- * "trigger -> save -> transfer" flow can be demoed repeatedly. The log
- * command stays read-only - the file is the only scene evidence and is
- * normally only overwritten by the next crash; manual clearing is a
- * debug-only path. On builds without the crashinfo config syserr_clr
- * compiles to the inline no-op from syserr_proto.h, so this call is
- * always safe and also covers the "crashed but not yet transferred"
- * intermediate state.
- */
-static void BBoxShellClearLog(void)
-{
-    const char *path = GetFaultLogPath();
-    unsigned int size = 0;
-
-    if (path == NULL) {
-        PRINT("bbox: clear: bad log path\r\n");
-        return;
-    }
-    if ((fs_adapt_stat(path, &size) != 0) || (size == 0)) {
-        PRINT("bbox: clear: no crash log found\r\n");
-    } else if (fs_adapt_delete(path) != 0) {
-        PRINT("bbox: clear: delete %s failed\r\n", path);
-        return;
-    } else {
-        PRINT("bbox: clear: %s (%u bytes) deleted\r\n", path, size);
-    }
-    syserr_clr();
-    PRINT("bbox: clear: crash flag cleared, ready for a fresh test\r\n");
-}
-
-/*
- * Command table. A line executes only on an exact match; while the buffer
- * is a proper prefix of a command (e.g. "cra" for "crash") it is kept for
- * further input, otherwise it is dropped immediately - garbage sent by
- * serial tools never blocks later commands, and character-by-character
- * typing still accumulates normally.
- */
-static const char *g_bbox_cmds[] = {"?", "help", "crash", "log", "clear", "raw", "dump"};
-
-static bool BBoxIsCmdPrefix(const char *s)
-{
-    uint32_t i;
-    size_t len = strlen(s);
-
-    for (i = 0; i < sizeof(g_bbox_cmds) / sizeof(g_bbox_cmds[0]); i++) {
-        if (strncmp(g_bbox_cmds[i], s, len) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool BBoxShellTryExec(void)
-{
-    if (g_bbox_line_len == 0) {
-        return false;
-    }
-    g_bbox_line[g_bbox_line_len] = '\0';
-
-    if ((strcmp(g_bbox_line, "?") == 0) || (strcmp(g_bbox_line, "help") == 0)) {
-        BBoxShellHelp();
-    } else if (strcmp(g_bbox_line, "crash") == 0) {
-        BBoxShellCrash();
-    } else if (strcmp(g_bbox_line, "log") == 0) {
-        BBoxShellDumpLog();
-    } else if (strcmp(g_bbox_line, "clear") == 0) {
-        BBoxShellClearLog();
-    } else if (strcmp(g_bbox_line, "raw") == 0) {
-        BBoxShellDumpRaw();
-#ifdef CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH
-    /* dump calls the chip-side crashinfo_dump(), a symbol that only exists
-     * in builds with the capture config enabled; the command is not
-     * registered otherwise (help skips it too), avoiding an undefined
-     * reference at link time */
-    } else if (strcmp(g_bbox_line, "dump") == 0) {
-        crashinfo_dump();
-#endif
-    } else {
-        if (!BBoxIsCmdPrefix(g_bbox_line)) {
-            g_bbox_line_len = 0; /* not a command prefix: drop, keep the line buffer clean */
-        }
-        return false;
-    }
-
-    g_bbox_line_len = 0;
-    PRINT("bbox> ");
-    return true;
-}
-
-static void BBoxShellTask(void *arg)
-{
-    (void)arg;
-    (void)osDelay(BBOX_MS_TO_TICKS(1000)); /* 1s: let the boot log finish and the UART driver settle */
-
-    /* register the debug UART RX callback in task context (overrides the
-     * default echo) to receive command-line input */
-    errcode_t ret = uapi_uart_register_rx_callback(SW_DEBUG_UART_BUS,
-        UART_RX_CONDITION_FULL_OR_SUFFICIENT_DATA_OR_IDLE, 1, BBoxShellRxCallback);
-    PRINT("\r\nbbox shell ready, type ? or help (rx register ret=0x%x)\r\nbbox> ", ret);
-
-    while (1) {
-        while (g_bbox_rx_tail != g_bbox_rx_head) {
-            char c = (char)g_bbox_rx_buf[g_bbox_rx_tail];
-            g_bbox_rx_tail = (g_bbox_rx_tail + 1) % BBOX_SHELL_RX_BUF_SIZE;
-
-            if ((c == '\r') || (c == '\n')) {
-                (void)BBoxShellTryExec();
-                g_bbox_line_len = 0;
-                continue;
-            }
-            if (g_bbox_line_len < (BBOX_SHELL_LINE_MAX - 1)) {
-                g_bbox_line[g_bbox_line_len++] = c;
-            } else {
-                g_bbox_line_len = 0; /* line too long: drop it */
-                continue;
-            }
-            (void)BBoxShellTryExec();
-        }
-        (void)osDelay(BBOX_MS_TO_TICKS(BBOX_SHELL_POLL_MS));
-    }
-}
-
-static void BBoxShellInit(void)
-{
-    /* mounts with the same mechanism as the blackbox framework (CORE_INIT),
-     * no changes to the app entry main.c */
-    osThreadAttr_t attr = {0};
-
-    attr.name = "bbox_shell";
-    attr.stack_size = 0x1000;
-    attr.priority = osPriorityNormal;
-    if (osThreadNew(BBoxShellTask, NULL, &attr) == NULL) {
-        PRINT("bbox: create shell task failed\r\n");
-    }
-}
-CORE_INIT_PRI(BBoxShellInit, 4);
-
-#endif /* BBOX_SHELL_ENABLE */
