@@ -110,10 +110,19 @@ def modify_kconfig_file(config_file, changes):
         return False
 
 def patch_target(target):
+    # hdc_lite takes over UART0 with its own command channel: remove the
+    # AT_COMMAND define so main.c no longer initializes the SDK AT engine
+    # (no "at" task, no UART0 rx callback, no platform command registration).
+    # Only active when ENABLE_PRODUCT_CONFIG_PATCH=true is exported by the
+    # build; other products keep the stock SDK AT behavior.
+    if "AT_COMMAND" in target["ws63-liteos-app"]["defines"]:
+        target["ws63-liteos-app"]["defines"].remove("AT_COMMAND")
+        print("  [nearlink patch] removed AT_COMMAND from ws63-liteos-app")
+
     target["ws63-liteos-xts"]["hso_enable_bt"] = False
     target["ws63-liteos-xts"]["hso_enable"] = False
     target["ws63-liteos-xts"]["ram_component_set"] = [
-        'i2c', 'uart', 'hso_log', 
+        'i2c', 'uart', 'hso_log',
         '-:security_unified',  # Removed: security driver not needed
         'dfx_set', 'sio_v151', 'i2s'
     ]
