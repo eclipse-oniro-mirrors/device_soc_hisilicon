@@ -20,10 +20,10 @@
 #include <stdint.h>
 
 #define BBOX_CRASH_GROUP_CNT        10
-#define BBOX_CRASH_BACKTRACE_DEPTH  10
+#define BBOX_CRASH_BACKTRACE_DEPTH  32
 #define BBOX_CRASH_STACK_SAVE_SIZE  (BBOX_CRASH_BACKTRACE_DEPTH * 8 + 4)
 #define BBOX_CRASH_TASK_NAME_MAX    32
-#define BBOX_CRASH_BACKTRACE_MAX    10
+#define BBOX_CRASH_BACKTRACE_MAX    32
 #define BBOX_CRASH_WATERLINE_MAX    40 /* stack water line words kept */
 #define BBOX_CRASH_TASK_LIST_MAX    37 /* matches task CB slot count */
 #define BBOX_CRASH_MEM_WORDS        6  /* crash-time mem snapshot words */
@@ -45,7 +45,7 @@
  */
 #define BBOX_CRASH_SIG_S             0x43524231U /* CRASHINFO_SIG_S "CRB1" */
 #define BBOX_CRASH_SIG_E        0x31425243U /* CRASHINFO_SIG_E "1BRC" */
-#define BBOX_CRASH_VERSION          1U         /* CRASHINFO_VERSION this parser understands */
+#define BBOX_CRASH_VERSION          2U         /* CRASHINFO_VERSION this parser understands */
 #define BBOX_TASK_CB_SIZE           108
 #define BBOX_TASK_CB_OFF_STATUS     4
 #define BBOX_TASK_CB_OFF_STACK_SIZE 12
@@ -167,6 +167,8 @@ typedef struct {
     uint32_t task_info_size;
     uint32_t task_list_cnt;
     bbox_task_item_t task_list[BBOX_CRASH_TASK_LIST_MAX];
+    /* Total LosTaskCB array bytes on flash (group_size[6]); the mem
+     * snapshot follows the array, so this is also its offset stride. */
     uint32_t task_cb_size;
     /* Faulting task block recovered from the LosTaskCB array on flash. */
     bool crash_task_found;
@@ -174,7 +176,6 @@ typedef struct {
     uint32_t crash_task_stack_size;
     uint32_t crash_task_top;
     uint32_t crash_task_priority;
-    uint32_t task_cb_bytes;
     uint32_t group_cnt;
     uint32_t group_size[BBOX_CRASH_GROUP_CNT];
     /* Crash-time mem pool snapshot (see group_size[8]), from crashinfo_save. */

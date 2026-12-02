@@ -116,7 +116,7 @@
 
 #ifdef CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH
 #define STACK_DEPTH 128
-#define STACK_SAVE_DEPTH 10
+#define STACK_SAVE_DEPTH 32
 #define STACK_SAVE_SIZE (STACK_SAVE_DEPTH * 8 + 4) /* |4B:count|4B:sp 4B:sp_content|4B:sp 4B:sp_content|...| */
 #define BASE_ADDR 0x200000
 #define CRASHINFO_GROUP_CNT 10
@@ -141,7 +141,7 @@
  */
 #define CRASHINFO_SIG_S       0x43524231U  /* "CRB1" */
 #define CRASHINFO_SIG_E  0x31425243U  /* "1BRC" */
-#define CRASHINFO_VERSION     1
+#define CRASHINFO_VERSION     2
 #endif
 
 #if defined(USE_CMSIS_OS) && defined(__LITEOS__)
@@ -925,12 +925,14 @@ static errcode_t crashinfo_size_check(uint32_t flash_save_size, uint32_t *crashi
     uint32_t header_size = sizeof(uint32_t) * 4 + sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
     /* data tail: crc16 + sig_e */
     uint32_t crc_tail_size = sizeof(uint16_t) + sizeof(uint32_t);
+    /* v2: the full LosTaskCB array is no longer stored - only a slim block
+     * |4B taskId|108B faulting-task CB| - so the record fits the 4KB
+     * partition with the complete scene (no cbarray trimming anymore). */
+    uint32_t slim_block_size = sizeof(uint32_t) + sizeof(LosTaskCB);
     uint32_t need_space = header_size + crc_tail_size +
         sizeof(uint32_t) + strlen(task_name) + 1 + sizeof(g_excInfo) + sizeof(exc_context_t) + STACK_SAVE_SIZE +
-        waterline_len + task_info_size + sizeof(uint32_t) + cbarray_len + mem_status_size;
-    *left_size = flash_save_size - (header_size + crc_tail_size +
-        sizeof(uint32_t) + strlen(task_name) + 1 + sizeof(g_excInfo) + sizeof(exc_context_t) + STACK_SAVE_SIZE +
-        waterline_len + task_info_size + sizeof(uint32_t) + mem_status_size);
+        waterline_len + task_info_size + sizeof(uint32_t) + slim_block_size + mem_status_size;
+    *left_size = flash_save_size - need_space;
     if (need_space > flash_save_size) {
         PRINT("No Space to Save the whole Crash Info\r\n");
         return ERRCODE_FAIL;
@@ -1045,7 +1047,8 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
     OsTaskWaterLineArrayGet(&waterline_addr, &waterline_len);
     OsTaskCBArrayGet(&cbarray_addr, &cbarray_len);
     if (crashinfo_size_check(flash_save_size, crashinfo_group_size, &left_size) != ERRCODE_SUCC) {
-        cbarray_len = left_size / sizeof(LosTaskCB) * sizeof(LosTaskCB);
+        PRINT("No Space to Save the whole Crash Info\r\n");
+        return;
     }
     uint32_t task_num = cbarray_len / sizeof(LosTaskCB);
     uint32_t task_info_size = crashinfo_taskinfo_get_size((LosTaskCB *)cbarray_addr);
@@ -1095,8 +1098,24 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
     flash_save_offset += waterline_len;
     crashinfo_taskinfo_save(flash_save_offset, (const LosTaskCB *)cbarray_addr);
     flash_save_offset += task_info_size;
-    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)cbarray_addr, cbarray_len);
-    flash_save_offset += cbarray_len;
+    /* v2 slim task block: |4B taskId|108B faulting-task CB| - the parser
+     * only needs the faulting task's fields, and this fits the 4KB
+     * partition with the full scene. For interrupt-phase crashes thrdPid
+     * is an irq number (not a task id), so the block carries an invalid id
+     * (0xFFFFFFFF) and no CB - the parser skips it gracefully. The full CB
+     * array byte length stays in group_size[6] so the parser can locate
+     * the mem snapshot that follows. */
+    uint32_t slim_id = 0xFFFFFFFFU;
+    if (g_excInfo.phase == 1 && g_excInfo.thrdPid < task_num) {
+        slim_id = g_excInfo.thrdPid;
+    }
+    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&slim_id, sizeof(slim_id));
+    flash_save_offset += sizeof(slim_id);
+    if (slim_id != 0xFFFFFFFFU) {
+        LosTaskCB *slim_cb = &((LosTaskCB *)(uintptr_t)cbarray_addr)[slim_id];
+        uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)slim_cb, sizeof(LosTaskCB));
+        flash_save_offset += sizeof(LosTaskCB);
+    }
     /* crash-time memory-pool snapshot: placed last, before the flag; filled
      * with 0 on capture failure so the already-saved scene stays intact.
      * Stats come from the bounded walk above - LOS_MemInfoGet() is not
