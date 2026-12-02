@@ -8,14 +8,13 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/main.c
     ${CMAKE_CURRENT_SOURCE_DIR}/reset_vector.S
     ${CMAKE_CURRENT_SOURCE_DIR}/clock_init.c
-    # Blackbox layout mirrors hi3861v100: the framework adapter impl sits at
-    # the app root; the rest (crash-partition parsing + chip-side prototypes
-    # + debug shell) is merged into test/blackbox_syserr.c per review
-    # feedback. Always built - the fault-log transfer is production
-    # capability, exactly like 3861; the debug shell inside is gated by
-    # BBOX_SHELL_ENABLE below.
+    # Blackbox layout mirrors hi3861v100: adapter impl and the
+    # crash-partition parse layer (blackbox_syserr.c) sit at the app root;
+    # the debug shell lives in test/blackbox_shell.c (verification only,
+    # gated by BBOX_SHELL_ENABLE below). Production builds do not
+    # depend on test/.
     ${CMAKE_CURRENT_SOURCE_DIR}/blackbox_adapter_impl.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/blackbox_syserr.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/blackbox_syserr.c
 )
 
 set(PUBLIC_HEADER
@@ -23,9 +22,8 @@ set(PUBLIC_HEADER
 )
 
 set(PRIVATE_HEADER
-    # test/syserr.h is the adapter's interface header (syserr_info_t +
-    # syserr_get/syserr_clr, shared by the app-root impl and the merged file).
-    ${CMAKE_CURRENT_SOURCE_DIR}/test
+    # syserr.h (adapter interface header) lives at the app root and is
+    # covered by PUBLIC_HEADER above.
     # Blackbox framework interface headers are referenced directly from the
     # upstream base/hiviewdfx/blackbox_lite (no copies). The relative path
     # walks up 8 levels to the OH/SDK tree root (both the in-tree CI build
@@ -70,14 +68,14 @@ endif()
 set(PRIVATE_DEFINES
     ${BBOX_LOG_VERSION_DEF}
 )
-# ---- blackbox debug shell (optional) ----
-# The shell commands in blackbox_syserr.c are gated by this macro inside the
-# file itself. OFF for release builds: the section compiles to nothing and
-# log reading goes over the AT channel, mirroring hi3861v100. Set to ON only
-# for verification builds - the shell owns the UART0 RX callback, mutually
+# ---- blackbox debug shell (optional, verification only) ----
+# test/blackbox_shell.c provides crash/log/clear/raw/dump commands over the
+# debug UART. OFF for release builds: nothing is compiled and no shell
+# source is added. The shell owns the UART0 RX callback, mutually
 # exclusive with AT input on the debug port.
 set(BBOX_SHELL_ENABLE OFF)
 if(BBOX_SHELL_ENABLE)
+    list(APPEND SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test/blackbox_shell.c)
     list(APPEND PRIVATE_DEFINES BBOX_SHELL_ENABLE)
 endif()
 
