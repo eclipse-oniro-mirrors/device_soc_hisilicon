@@ -46,7 +46,6 @@
 #define BBOX_CRASH_SIG_S             0x43524231U /* CRASHINFO_SIG_S "CRB1" */
 #define BBOX_CRASH_SIG_E        0x31425243U /* CRASHINFO_SIG_E "1BRC" */
 #define BBOX_CRASH_VERSION          2U         /* CRASHINFO_VERSION this parser understands */
-#define BBOX_TASK_CB_SIZE           108
 #define BBOX_TASK_CB_OFF_STATUS     4
 #define BBOX_TASK_CB_OFF_STACK_SIZE 12
 #define BBOX_TASK_CB_OFF_TOP        16

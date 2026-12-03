@@ -846,7 +846,8 @@ static uint32_t crashinfo_taskinfo_get_size(const LosTaskCB *all_task_array)
         }
         save_size += sizeof(uint32_t);
         save_size += sizeof(uint32_t);
-        save_size += strlen(task_cb->taskName) + 1;
+        /* NULL taskName counts as an empty name, matching crashinfo_taskinfo_save */
+        save_size += strlen((task_cb->taskName != NULL) ? task_cb->taskName : "") + 1;
     }
     return save_size;
 }
@@ -900,11 +901,16 @@ static void crashinfo_taskinfo_save(uint32_t flash_save_offset, const LosTaskCB 
         semid = (task_cb->taskSem != NULL) ? ((LosSemCB *)task_cb->taskSem)->semId : INVALID_SEM_ID;
         uapi_sfc_reg_write(save_offset, (uint8_t *)(uintptr_t)&semid, sizeof(uint32_t));
         save_offset += sizeof(uint32_t);
-        task_name_size[task_cb->taskId] = strlen(task_cb->taskName);
+        /* A NULL taskName degrades to an empty name instead of crashing the
+         * crash collector itself: this loop runs after the partition erase,
+         * so a crash here would also lose the old record. */
+        const char *task_name = (task_cb->taskName != NULL) ? task_cb->taskName : "";
+        uint32_t task_name_len = strlen(task_name);
+        task_name_size[task_cb->taskId] = task_name_len;
         uapi_sfc_reg_write(save_offset, (uint8_t *)(uintptr_t)&(task_name_size[task_cb->taskId]), sizeof(uint32_t));
         save_offset += sizeof(uint32_t);
-        uapi_sfc_reg_write(save_offset, (uint8_t *)(uintptr_t)(task_cb->taskName), strlen(task_cb->taskName) + 1);
-        save_offset += strlen(task_cb->taskName) + 1;
+        uapi_sfc_reg_write(save_offset, (uint8_t *)(uintptr_t)task_name, task_name_len + 1);
+        save_offset += task_name_len + 1;
         cnt++;
     }
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&cnt, sizeof(uint32_t));
@@ -917,6 +923,9 @@ static errcode_t crashinfo_size_check(uint32_t flash_save_size, uint32_t *crashi
     uint32_t cbarray_addr = 0;
     uint32_t cbarray_len = 0;
     char *task_name = OsCurTaskNameGetExt();
+    if (task_name == NULL) {
+        task_name = ""; /* NULL name degrades to empty instead of crashing the collector */
+    }
     OsTaskWaterLineArrayGet(&waterline_addr, &waterline_len);
     OsTaskCBArrayGet(&cbarray_addr, &cbarray_len);
     uint32_t task_info_size = crashinfo_taskinfo_get_size((LosTaskCB *)cbarray_addr);
@@ -1041,6 +1050,9 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
         return;
     }
     char *task_name = OsCurTaskNameGetExt();
+    if (task_name == NULL) {
+        task_name = ""; /* NULL name degrades to empty instead of crashing the collector */
+    }
     uint32_t waterline_addr = 0, waterline_len = 0, cbarray_addr = 0, cbarray_len = 0;
     uint32_t task_name_len = strlen(task_name);
 
