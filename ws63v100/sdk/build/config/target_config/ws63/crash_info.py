@@ -110,8 +110,20 @@ if __name__ == "__main__":
             sys.exit(1)
         version = struct.unpack('<I', file.read(4))[0]
         write_file.write(f"magic:{hex(magic)} version:{version}\n")
+        # Only the v1 (full CB array) and v2 (slim block) layouts are
+        # understood; anything else (future or dirty) is rejected instead of
+        # being misparsed as one of them.
+        if version not in (1, 2):
+            print(f"unsupported crash record version: {version}, stop parsing")
+            sys.exit(1)
 
         group_cnt = struct.unpack('<I', file.read(4))[0]
+        # The firmware always writes CRASHINFO_GROUP_CNT(10) entries; a torn
+        # header can carry anything. The fields below index up to
+        # group_size[7], so reject before those indexes exist.
+        if group_cnt < 8 or group_cnt > 10:
+            print(f"invalid group_cnt: {group_cnt}, record may be torn or dirty")
+            sys.exit(1)
         # GROUP SIZE INFO
         group_size = []
         for i in range(group_cnt):
@@ -124,26 +136,42 @@ if __name__ == "__main__":
         write_file.write('data_len:' + str(data_len) + '\n')
 
         # ---- Integrity check: data-region CRC16 + tail flag ----
-        if data_len > 0:
-            data_start = file.tell()
-            region = file.read(data_len)
-            stored_crc = struct.unpack('<H', file.read(2))[0]
-            tail_magic = struct.unpack('<I', file.read(4))[0]
-            calc_crc = crc16_ccitt(region)
-            if (tail_magic == SIG_E) and (calc_crc == stored_crc):
-                write_file.write(f"crc16:0x{stored_crc:04x} verified OK\n")
-            else:
-                write_file.write(f"crc16 MISMATCH (calc 0x{calc_crc:04x}, stored 0x{stored_crc:04x}, ")
-                write_file.write(f"tail {hex(tail_magic)}) - record may be torn or dirty\n")
-            file.seek(data_start)  # back to the data-region start and keep parsing
+        # The data_len word sits in the header (outside the CRC'd region), so
+        # validate it and the truncated-read case before unpacking the tail;
+        # a record whose CRC does not verify is torn or dirty and parsing
+        # stops instead of feeding garbage lengths into struct errors (the
+        # C-side parser rejects the same cases).
+        if data_len <= 0 or data_len > len(data):
+            print(f"invalid data_len: {data_len}, stop parsing (torn record)")
+            sys.exit(1)
+        data_start = file.tell()
+        region = file.read(data_len)
+        crc_tail = file.read(6)  # stored crc16 (2B) + tail magic (4B)
+        if len(region) != data_len or len(crc_tail) != 6:
+            write_file.write(f"data region truncated: want {data_len} bytes, got {len(region)}\n")
+            print("truncated data region, stop parsing (torn record)")
+            sys.exit(1)
+        stored_crc = struct.unpack('<H', crc_tail[:2])[0]
+        tail_magic = struct.unpack('<I', crc_tail[2:])[0]
+        calc_crc = crc16_ccitt(region)
+        if (tail_magic == SIG_E) and (calc_crc == stored_crc):
+            write_file.write(f"crc16:0x{stored_crc:04x} verified OK\n")
+        else:
+            write_file.write(f"crc16 MISMATCH (calc 0x{calc_crc:04x}, stored 0x{stored_crc:04x}, ")
+            write_file.write(f"tail {hex(tail_magic)}) - record is torn or dirty\n")
+            print("crc16 mismatch, stop parsing (torn or dirty record)")
+            sys.exit(1)
+        file.seek(data_start)  # back to the data-region start and keep parsing
 
         # ---- TASK NAME: trust name_len (truncated records with all-zero
         # group_size parse the same way) ----
         task_name_len = struct.unpack('<I', file.read(4))[0]
         write_file.write('task_name:')
+        task_name_str = ''
         if 0 < task_name_len < 256:
             name = struct.unpack(f'<{task_name_len}s', file.read(task_name_len))[0]
-            write_file.write(name.decode('ascii', errors='replace'))
+            task_name_str = name.decode('ascii', errors='replace')
+            write_file.write(task_name_str)
         write_file.write('\n')
         file.seek(1, 1)  # skip the trailing '\0'
         # EXC INFO
@@ -247,15 +275,15 @@ if __name__ == "__main__":
             backtrace_sp = struct.unpack('<I', file.read(4))[0]
             backtrace_sp_content = struct.unpack('<I', file.read(4))[0]
             write_file.write('sp addr : ' + f"{hex(backtrace_sp)}" + ' , sp content : ' + f"{hex(backtrace_sp_content)}" + '\n')
-        move_size = 80 - backtrace_count * 8
+        # The backtrace area is one fixed STACK_SAVE_SIZE region (v1: 84B,
+        # v2: 260B); the count word and count*8 pair bytes are already read,
+        # so skip only the remainder. group_size[3] publishes the exact
+        # value; a zeroed table (truncated record) falls back to the layout
+        # implied by the record version.
+        stack_save_size = group_size[3] if group_size[3] > 0 else (260 if version >= 2 else 84)
+        move_size = stack_save_size - 4 - backtrace_count * 8
         file.seek(move_size,1)
         task_num = struct.unpack('<I', file.read(4))[0]
-        # TASK INFO
-        write_file.write('==== TASK INFO ====\n')
-        write_file.write('Name              TaskEntryAddr       TID    Priority   Status       StackSize    ')
-        write_file.write('WaterLine      StackPoint   TopOfStack   SemID        EventMask\n')
-        write_file.write('----              -------------       ---    --------   ------       ---------    ')
-        write_file.write('---------      ----------   ----------   -----        ---------\n')
         # WATERLINE INFO
         # A normal record stores the water line length in the fourth group
         # size entry; truncated records on the 4KB overflow path carry an
@@ -275,7 +303,6 @@ if __name__ == "__main__":
         # truncated all zero records fall back to the live kernel measured value
         task_info_size = group_size[7] if group_size[7] > 0 else LOS_TASK_CB_SIZE
         task_info_cnt = struct.unpack('<I', file.read(4))[0]
-        task_info_total_size = group_size[6] // task_info_size
         ## TASK NAME INFO
         task_semId_arr = []
         task_name_arr = []
@@ -292,11 +319,34 @@ if __name__ == "__main__":
 
         task_info_addr = file.tell()
         task_info_index = 0
-        # Dirty-data clamp: an oversized task_num makes seek/read run past the
-        # file end and break parsing; cap it by the number of entries the
-        # remaining file space can hold
-        max_tasks = max((len(data) - task_info_addr) // max(task_info_size, 1), 0)
-        task_num = min(task_num, max_tasks)
+        if version >= 2:
+            # v2 dropped the full LosTaskCB array from the record: only the
+            # faulting task's CB survives (printed by the slim-block section
+            # below), so the per-slot table has nothing to walk. The name
+            # list is still complete though, so print it as a name+semid
+            # inventory of the tasks that were alive at crash time. No
+            # waterline column here: the name list carries no taskId, so
+            # per-slot water lines cannot be joined reliably once unused
+            # slots shift the two indexes apart.
+            if task_name_arr:
+                write_file.write('==== ALIVE TASK LIST (v2: name/semid only) ====\n')
+                write_file.write('Name              SemID\n')
+                write_file.write('----              -----\n')
+                for i in range(len(task_name_arr)):
+                    write_file.write(''.join(task_name_arr[i]).ljust(18))
+                    write_file.write(f"{hex(task_semId_arr[i])}\n")
+            task_num = 0
+        else:
+            write_file.write('==== TASK INFO ====\n')
+            write_file.write('Name              TaskEntryAddr       TID    Priority   Status       StackSize    ')
+            write_file.write('WaterLine      StackPoint   TopOfStack   SemID        EventMask\n')
+            write_file.write('----              -------------       ---    --------   ------       ---------    ')
+            write_file.write('---------      ----------   ----------   -----        ---------\n')
+            # Dirty-data clamp: an oversized task_num makes seek/read run past the
+            # file end and break parsing; cap it by the number of entries the
+            # remaining file space can hold
+            max_tasks = max((len(data) - task_info_addr) // max(task_info_size, 1), 0)
+            task_num = min(task_num, max_tasks)
         for i in range(task_num):
             if task_info_index >= len(task_name_arr):
                 break
@@ -341,31 +391,41 @@ if __name__ == "__main__":
             line_index = 0
 
         # ---- v2 slim task block + MEM SNAPSHOT ----
-        # v2 (version >= 2): the full CB array is replaced by a slim block
-        # |4B taskId|108B faulting-task CB| right after the task list, and
-        # the mem snapshot follows it. v1 records keep the array layout.
-        file.seek(task_info_addr + task_num * task_info_size, 0)
-        slim_id, = struct.unpack('<I', file.read(4))
-        if version >= 2 and slim_id != 0xFFFFFFFF:
-            slim = file.read(108)
-            (sp, status, prio, _flag, stack_size, top, tid, entry, _semcb,
-             _p1, _p2, _p3, _p4, _p5, _p6, _p7, _p8, _p9, _p10, _p11,
-             eventmask) = struct.unpack('<IHH' + 'I' * 19, slim[:84])
-            write_file.write('==== FAULTING TASK (v2 slim) ====\n')
-            name = ''.join(task_name_arr[tid]) if tid < len(task_name_arr) else ''
-            write_file.write(name.ljust(18))
-            write_file.write(f"{hex(entry)}".ljust(20))
-            write_file.write(f"{hex(tid)}".ljust(7))
-            write_file.write(f"{str(prio)}".ljust(11))
-            write_file.write(task_info_get_status(status).ljust(13))
-            write_file.write(f"{hex(stack_size)}".ljust(13))
-            wl = waterline_group[tid] if tid < len(waterline_group) else 0
-            write_file.write(f"{hex(wl)}".ljust(15) + '\n')
-            mem_offset = task_info_addr + task_num * task_info_size + 4 + 108
+        # v2 (version >= 2) replaced the full CB array with a slim block
+        # |4B taskId|108B faulting-task CB| right after the task list; the
+        # mem snapshot follows it (112B past the task list when the CB is
+        # present, 4B for the 0xFFFFFFFF interrupt-phase placeholder that
+        # carries no CB). v1 records keep the full array and the mem
+        # snapshot follows the array.
+        if version >= 2:
+            file.seek(task_info_addr, 0)
+            slim_id, = struct.unpack('<I', file.read(4))
+            if slim_id != 0xFFFFFFFF:
+                slim = file.read(LOS_TASK_CB_SIZE)
+                # only the first 84B carry interpreted fields (stackPointer/
+                # status/priority/flags/stackSize/topOfStack/taskId/taskEntry);
+                # the remaining words are unpacked as opaque padding
+                (sp, status, prio, _flag, stack_size, top, tid, entry, _semcb,
+                 _p1, _p2, _p3, _p4, _p5, _p6, _p7, _p8, _p9, _p10, _p11, _p12,
+                 eventmask) = struct.unpack('<IHH' + 'I' * 19, slim[:84])
+                write_file.write('==== FAULTING TASK (v2 slim) ====\n')
+                write_file.write(task_name_str.ljust(18))
+                write_file.write(f"{hex(entry)}".ljust(20))
+                write_file.write(f"{hex(tid)}".ljust(7))
+                write_file.write(f"{str(prio)}".ljust(11))
+                write_file.write(task_info_get_status(status).ljust(13))
+                write_file.write(f"{hex(stack_size)}".ljust(13))
+                wl = waterline_group[tid] if tid < len(waterline_group) else 0
+                write_file.write(f"{hex(wl)}".ljust(15) + '\n')
+                mem_offset = task_info_addr + 4 + LOS_TASK_CB_SIZE
+            else:
+                mem_offset = task_info_addr + 4
         elif task_num > 0:
             mem_offset = task_info_addr + task_num * task_info_size
         else:
             mem_offset = 0
+        # ---- MEM SNAPSHOT (crash time): follows the task block in every layout ----
+        if mem_offset > 0 and mem_offset + MEM_STATUS_WORDS * 4 <= len(data):
             file.seek(mem_offset, 0)
             mem_words = struct.unpack(f'<{MEM_STATUS_WORDS}I', file.read(MEM_STATUS_WORDS * 4))
             if mem_words[0] != 0xFFFFFFFF and mem_words[1] != 0xFFFFFFFF:
