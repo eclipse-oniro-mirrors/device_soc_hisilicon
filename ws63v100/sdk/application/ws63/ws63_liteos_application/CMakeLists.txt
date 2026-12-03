@@ -86,7 +86,11 @@ set(PUBLIC_DEFINES
 set(COMPONENT_PUBLIC_CCFLAGS
 )
 
+# Keep frame pointers so the kernel exception handler can walk a precise
+# call chain (fp-based backtrace) in the crash dump; without this the
+# fallback is a stack-content scan that may repeat frames.
 set(COMPONENT_CCFLAGS
+    -fno-omit-frame-pointer
 )
 
 set(WHOLE_LINK

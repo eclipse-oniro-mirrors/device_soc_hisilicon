@@ -115,6 +115,19 @@
 #define CONTEXT_OFFSET          (4 * 4 + 33 * 4 + 4)
 
 #ifdef CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH
+/*
+ * Compile-time guard: the crashinfo collector and the parser mirror
+ * fixed LosTaskCB field offsets (status @4, stackSize @12, topOfStack @16,
+ * taskId @20) that depend on the kernel build configuration. If the kernel
+ * is rebuilt with a different layout (e.g. LOSCFG_SCHED_MQ enabled), these
+ * static asserts fail the build instead of silently reading shifted fields.
+ */
+#include <stddef.h>
+typedef char cb_status_off_check[(offsetof(LosTaskCB, taskStatus) == 4) ? 1 : -1];
+typedef char cb_stacksize_off_check[(offsetof(LosTaskCB, stackSize) == 12) ? 1 : -1];
+typedef char cb_top_off_check[(offsetof(LosTaskCB, topOfStack) == 16) ? 1 : -1];
+typedef char cb_taskid_off_check[(offsetof(LosTaskCB, taskId) == 20) ? 1 : -1];
+typedef char cb_size_check[(sizeof(LosTaskCB) == 108) ? 1 : -1];
 #define STACK_DEPTH 128
 #define STACK_SAVE_DEPTH 32
 #define STACK_SAVE_SIZE (STACK_SAVE_DEPTH * 8 + 4) /* |4B:count|4B:sp 4B:sp_content|4B:sp 4B:sp_content|...| */
