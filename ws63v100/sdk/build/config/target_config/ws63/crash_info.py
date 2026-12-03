@@ -332,8 +332,8 @@ if __name__ == "__main__":
                 write_file.write('==== ALIVE TASK LIST (v2: name/semid only) ====\n')
                 write_file.write('Name              SemID\n')
                 write_file.write('----              -----\n')
-                for i in range(len(task_name_arr)):
-                    write_file.write(''.join(task_name_arr[i]).ljust(18))
+                for i, name_chars in enumerate(task_name_arr):
+                    write_file.write(''.join(name_chars).ljust(18))
                     write_file.write(f"{hex(task_semId_arr[i])}\n")
             task_num = 0
         else:
