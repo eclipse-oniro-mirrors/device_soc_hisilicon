@@ -119,7 +119,7 @@ if __name__ == "__main__":
             print(f"no valid crash record (sig_s={hex(sig_s)}), partition may be empty or erased")
             sys.exit(1)
         version = struct.unpack('<I', file.read(4))[0]
-        write_file.write(f"magic:{hex(sig_s)} version:{version}" + (" (transferred)" if transferred else "") + "\n")
+        write_file.write(f"sig_s:{hex(sig_s)} version:{version}" + (" (transferred)" if transferred else "") + "\n")
         # Only the v1 (full CB array) and v2 (slim block) layouts are
         # understood; anything else (future or dirty) is rejected instead of
         # being misparsed as one of them.
