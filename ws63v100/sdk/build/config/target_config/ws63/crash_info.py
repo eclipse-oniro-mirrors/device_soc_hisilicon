@@ -104,12 +104,22 @@ if __name__ == "__main__":
     file = open(bin_path, "rb")
     with open(format_path,'w') as write_file:
         # ---- header: magic / version / group_cnt / group_size[] / data_len ----
-        magic = struct.unpack('<I', file.read(4))[0]
-        if magic != SIG_S:
-            print(f"no valid crash record (magic={hex(magic)}), partition may be empty or cleared")
+        sig_s = struct.unpack('<I', file.read(4))[0]
+        # SIG_S: untouched record. 0: the boot-time transfer cleared the flag
+        # but the data region survives until the next crash erases the
+        # partition - parse it anyway, the CRC check below decides validity.
+        # Anything else (0xFFFFFFFF erased / garbage) is rejected here.
+        transferred = False
+        if sig_s == SIG_S:
+            pass
+        elif sig_s == 0:
+            transferred = True
+            print("sig_s cleared: record already transferred, parsing data region anyway")
+        else:
+            print(f"no valid crash record (sig_s={hex(sig_s)}), partition may be empty or erased")
             sys.exit(1)
         version = struct.unpack('<I', file.read(4))[0]
-        write_file.write(f"magic:{hex(magic)} version:{version}\n")
+        write_file.write(f"magic:{hex(sig_s)} version:{version}" + (" (transferred)" if transferred else "") + "\n")
         # Only the v1 (full CB array) and v2 (slim block) layouts are
         # understood; anything else (future or dirty) is rejected instead of
         # being misparsed as one of them.

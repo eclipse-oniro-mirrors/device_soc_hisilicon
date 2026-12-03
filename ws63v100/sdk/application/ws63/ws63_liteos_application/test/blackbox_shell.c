@@ -27,6 +27,8 @@
  *   raw      print the first 16 words of the crash partition (shows the
  *            actual sig_s/data_len content)
  *   dump     invoke the kernel-side crashinfo_dump() to parse the partition
+ *   xdump    print the whole crash partition as hex lines; rebuild offline
+ *            with the companion xdump2bin.py and parse with crash_info.py
  *
  * Enabling: add BBOX_SHELL_ENABLE to PRIVATE_DEFINES in CMakeLists.
  * Note: the shell registers an RX callback on the debug UART (UART0) and
@@ -98,7 +100,8 @@ static void BBoxShellHelp(void)
           "  log      : dump crash log to uart (read-only, file is kept)\r\n"
           "  clear    : delete crash log file and clear the crash flag (debug)\r\n"
           "  raw      : print first 16 words of the crash partition\r\n"
-          "  dump     : kernel-side crashinfo_dump() of the crash partition\r\n");
+          "  dump     : kernel-side crashinfo_dump() of the crash partition\r\n"
+          "  xdump    : whole crash partition as hex (offline: xdump2bin.py)\r\n");
 }
 
 /* Diagnostics: dump the first 16 words of the crash partition to show the
@@ -122,6 +125,71 @@ static void BBoxShellDumpRaw(void)
     for (i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
         PRINT("bbox: raw: w[%u] = 0x%08x\r\n", i, words[i]);
     }
+}
+
+/*
+ * Dump the whole crash partition as "DUMP%04x <32 lowercase hex>" lines so
+ * the PC side can rebuild the exact partition image from a saved serial log
+ * (companion tool xdump2bin.py) and run crash_info.py offline. Works after
+ * the boot-time transfer too: the transfer only clears sig_s, the data
+ * region survives until the next crash erases the partition. 256 lines,
+ * ~12KB of text, about one second at 115200 baud. The offset prefix lets
+ * the converter validate continuity, so a torn line is detected instead of
+ * silently corrupting the image.
+ */
+#define BBOX_DUMP_BIN_CHUNK 64
+#define BBOX_DUMP_BIN_LINE  48 /* "DUMPxxxx " + 32 hex + "\r\n" + slack */
+static void BBoxShellDumpBin(void)
+{
+    partition_information_t part = {0};
+    uint8_t buf[BBOX_DUMP_BIN_CHUNK];
+    char line[BBOX_DUMP_BIN_LINE];
+    static const char hex_digits[] = "0123456789abcdef";
+    uint32_t base;
+    uint32_t size;
+    uint32_t offset = 0;
+
+    if (uapi_partition_get_info(PARTITION_CRASH_INFO, &part) != ERRCODE_SUCC) {
+        PRINT("bbox: xdump: partition get failed\r\n");
+        return;
+    }
+    base = part.part_info.addr_info.addr;
+    size = part.part_info.addr_info.size;
+    PRINT("bbox: xdump: crash part addr 0x%x size 0x%x, begin\r\n", base, size);
+    while (offset < size) {
+        uint32_t chunk = ((size - offset) > BBOX_DUMP_BIN_CHUNK) ? BBOX_DUMP_BIN_CHUNK : (size - offset);
+        uint32_t line_off;
+        if (uapi_sfc_reg_read(base + offset, buf, chunk) != ERRCODE_SUCC) {
+            PRINT("bbox: xdump: flash read failed at offset 0x%x\r\n", offset);
+            return;
+        }
+        for (line_off = 0; line_off < chunk; line_off += 16) {
+            uint32_t n = chunk - line_off;
+            uint32_t pos = 0;
+            uint32_t k;
+            if (n > 16) {
+                n = 16;
+            }
+            line[pos++] = 'D';
+            line[pos++] = 'U';
+            line[pos++] = 'M';
+            line[pos++] = 'P';
+            line[pos++] = hex_digits[((offset + line_off) >> 12) & 0xF];
+            line[pos++] = hex_digits[((offset + line_off) >> 8) & 0xF];
+            line[pos++] = hex_digits[((offset + line_off) >> 4) & 0xF];
+            line[pos++] = hex_digits[(offset + line_off) & 0xF];
+            line[pos++] = ' ';
+            for (k = 0; k < n; k++) {
+                line[pos++] = hex_digits[buf[line_off + k] >> 4];
+                line[pos++] = hex_digits[buf[line_off + k] & 0xF];
+            }
+            line[pos++] = '\r';
+            line[pos++] = '\n';
+            (void)uapi_uart_write(SW_DEBUG_UART_BUS, (const uint8_t *)line, pos, 0);
+        }
+        offset += chunk;
+    }
+    PRINT("bbox: xdump: done, %u bytes\r\n", size);
 }
 
 static void BBoxShellCrash(void)
@@ -228,7 +296,7 @@ static void BBoxShellClearLog(void)
  * serial tools never blocks later commands, and character-by-character
  * typing still accumulates normally.
  */
-static const char *g_bbox_cmds[] = {"?", "help", "crash", "log", "clear", "raw", "dump"};
+static const char *g_bbox_cmds[] = {"?", "help", "crash", "log", "clear", "raw", "dump", "xdump"};
 
 static bool BBoxIsCmdPrefix(const char *s)
 {
@@ -260,6 +328,8 @@ static bool BBoxShellTryExec(void)
         BBoxShellClearLog();
     } else if (strcmp(g_bbox_line, "raw") == 0) {
         BBoxShellDumpRaw();
+    } else if (strcmp(g_bbox_line, "xdump") == 0) {
+        BBoxShellDumpBin();
 #ifdef CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH
     /* dump calls the chip-side crashinfo_dump(), a symbol that only exists
      * in builds with the capture config enabled; the command is not
