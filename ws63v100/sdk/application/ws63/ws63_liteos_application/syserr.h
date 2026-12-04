@@ -20,24 +20,32 @@
 #include <stdint.h>
 
 #define BBOX_CRASH_GROUP_CNT        10
-#define BBOX_CRASH_BACKTRACE_DEPTH  10
+#define BBOX_CRASH_BACKTRACE_DEPTH  32
 #define BBOX_CRASH_STACK_SAVE_SIZE  (BBOX_CRASH_BACKTRACE_DEPTH * 8 + 4)
 #define BBOX_CRASH_TASK_NAME_MAX    32
-#define BBOX_CRASH_BACKTRACE_MAX    10
+#define BBOX_CRASH_BACKTRACE_MAX    32
 #define BBOX_CRASH_WATERLINE_MAX    40 /* stack water line words kept */
 #define BBOX_CRASH_TASK_LIST_MAX    37 /* matches task CB slot count */
 #define BBOX_CRASH_MEM_WORDS        6  /* crash-time mem snapshot words */
 #define BBOX_MEM_STATUS_SIZE        (BBOX_CRASH_MEM_WORDS * 4)
 /*
  * Structured crash record flags, written by crashinfo_save() in
- * exception_riscv.c: |magic("CRB1", written LAST as the completion flag)|
- * |version|group_cnt|group_size[]|data_len|data...|crc16|tail magic("1BRC")|.
+ * exception_riscv.c: |sig_s("CRB1", written LAST as the completion flag)|
+ * |version|group_cnt|group_size[]|data_len|data...|crc16|sig_e("1BRC")|.
  * Mirrors hi3861's sig_s/sig_e + crc_val head/tail CRC design.
  */
-#define BBOX_CRASH_FLAG             0x43524231U /* CRASHINFO_MAGIC "CRB1" */
-#define BBOX_CRASH_TAIL_FLAG        0x31425243U /* CRASHINFO_TAIL_MAGIC "1BRC" */
-#define BBOX_CRASH_VERSION          1U         /* CRASHINFO_VERSION this parser understands */
-#define BBOX_TASK_CB_SIZE           108
+/*
+ * Record start/end signatures, named after hi3861's sig_s/sig_e for
+ * consistency. NOTE: ws63 keeps its own values ("CRB1"/"1BRC") and its own
+ * commit model - sig_s is written LAST as the completion flag, while 3861
+ * assembles the record in RAM and flushes it in one shot (per disassembly of
+ * libsystem.a: hi_syserr_save_cmn_info_step1 / syserr_check_crc / hi_syserr_get).
+ * sig_s and sig_e are NOT required to be equal here (3861 checks sig_s == sig_e
+ * as part of its validation chain).
+ */
+#define BBOX_CRASH_SIG_S             0x43524231U /* CRASHINFO_SIG_S "CRB1" */
+#define BBOX_CRASH_SIG_E        0x31425243U /* CRASHINFO_SIG_E "1BRC" */
+#define BBOX_CRASH_VERSION          2U         /* CRASHINFO_VERSION this parser understands */
 #define BBOX_TASK_CB_OFF_STATUS     4
 #define BBOX_TASK_CB_OFF_STACK_SIZE 12
 #define BBOX_TASK_CB_OFF_TOP        16
@@ -125,7 +133,7 @@ typedef struct {
 } bbox_mem_pool_status_t;
 
 /*
- * Syserr output: crash context plus event/reset-cause mapping.
+ * Syserr output: crash context parsed from the flash record.
  * Field names follow the legacy adapter to ease formatter reuse.
  */
 typedef struct {
@@ -158,6 +166,8 @@ typedef struct {
     uint32_t task_info_size;
     uint32_t task_list_cnt;
     bbox_task_item_t task_list[BBOX_CRASH_TASK_LIST_MAX];
+    /* Total LosTaskCB array bytes on flash (group_size[6]); the mem
+     * snapshot follows the array, so this is also its offset stride. */
     uint32_t task_cb_size;
     /* Faulting task block recovered from the LosTaskCB array on flash. */
     bool crash_task_found;
@@ -165,7 +175,6 @@ typedef struct {
     uint32_t crash_task_stack_size;
     uint32_t crash_task_top;
     uint32_t crash_task_priority;
-    uint32_t task_cb_bytes;
     uint32_t group_cnt;
     uint32_t group_size[BBOX_CRASH_GROUP_CNT];
     /* Crash-time mem pool snapshot (see group_size[8]), from crashinfo_save. */
@@ -178,21 +187,16 @@ typedef struct {
     uint32_t mem_usage_waterline;
     bool mem_valid;
     /*
-     * Event/reset-cause mapping results, filled by syserr_get().
      * mem_pool_addr feeds the formatter's PoolAddr output;
      * mem_is_crash_time tells crash-time snapshot from runtime fallback.
      */
     uint32_t mem_pool_addr;
     bool mem_is_crash_time;
-    uint32_t reboot_cause;
-    const char* event;
-    const char* error_desc;
-    const char* reboot_cause_name;
 } syserr_info_t;
 
 /*
- * Read the crash partition: verify magic + CRC16, parse the context,
- * and map event/reset causes. Returns 0 with info filled, or -1 when
+ * Read the crash partition: verify sig_s + CRC16, parse the context,
+ * Returns 0 with info filled, or -1 when
  * there is no valid record or verification fails.
  */
 int32_t syserr_get(syserr_info_t* info);
@@ -200,7 +204,5 @@ int32_t syserr_get(syserr_info_t* info);
 /* Clear the chip-side crash flag (after the log is fully saved). */
 void syserr_clr(void);
 
-/* Readable exception phase name, matching hi3861v100 output. */
-const char* syserr_phase_name(uint16_t phase);
-
 #endif /* BBOX_WS63_SYSERR_H */
+
