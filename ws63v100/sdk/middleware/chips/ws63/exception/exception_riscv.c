@@ -1,5 +1,5 @@
 /*
- *   Copyright (c) 2020 HiSilicon (Shanghai) Technologies CO., LIMITED.
+ *   Copyright (c) 2026 HiSilicon (Shanghai) Technologies CO., LIMITED.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -51,6 +51,7 @@
 #include "los_sched_pri.h"
 #include "los_task_pri.h"
 #include "los_sem_pri.h"
+#include "los_memory.h"
 #endif
 #include "fcntl.h"
 #include "unistd.h"
@@ -114,15 +115,46 @@
 #define CONTEXT_OFFSET          (4 * 4 + 33 * 4 + 4)
 
 #ifdef CONFIG_SUPPORT_CRASHINFO_SAVE_TO_FLASH
+/*
+ * Compile-time guard: the crashinfo collector and the parser mirror
+ * fixed LosTaskCB field offsets (status @4, stackSize @12, topOfStack @16,
+ * taskId @20) that depend on the kernel build configuration. If the kernel
+ * is rebuilt with a different layout (e.g. LOSCFG_SCHED_MQ enabled), these
+ * static asserts fail the build instead of silently reading shifted fields.
+ */
+#include <stddef.h>
+typedef char cb_status_off_check[(offsetof(LosTaskCB, taskStatus) == 4) ? 1 : -1];
+typedef char cb_stacksize_off_check[(offsetof(LosTaskCB, stackSize) == 12) ? 1 : -1];
+typedef char cb_top_off_check[(offsetof(LosTaskCB, topOfStack) == 16) ? 1 : -1];
+typedef char cb_taskid_off_check[(offsetof(LosTaskCB, taskId) == 20) ? 1 : -1];
+typedef char cb_size_check[(sizeof(LosTaskCB) == 108) ? 1 : -1];
 #define STACK_DEPTH 128
-#define STACK_SAVE_DEPTH 10
+#define STACK_SAVE_DEPTH 32
 #define STACK_SAVE_SIZE (STACK_SAVE_DEPTH * 8 + 4) /* |4B:count|4B:sp 4B:sp_content|4B:sp 4B:sp_content|...| */
 #define BASE_ADDR 0x200000
 #define CRASHINFO_GROUP_CNT 10
+#define CRASHINFO_MEM_STATUS_WORDS 6   /* crash-time snapshot words, layout aligned with the adapter */
 #define INVALID_SEM_ID  0xFFFFFFFF
 #define TASK_NAME_MAX 23
 
-static uint32_t g_crashinfo_flag = 0xdeadbeef;
+/*
+ * Crash-partition header: magic + version + group_cnt + group_size[CNT] +
+ * data_len. magic doubles as the "save completed" flag (written last), and
+ * status_get only trusts magic. Mirrors the sig_s/sig_e + log_ver head/tail
+ * validation idea of hi3861's hi_syserr_info.
+ */
+/*
+ * Record start/end signatures, named after hi3861's sig_s/sig_e for
+ * consistency. NOTE: ws63 keeps its own values ("CRB1"/"1BRC") and its own
+ * commit model - sig_s is written LAST as the completion flag, while 3861
+ * assembles the record in RAM and flushes it in one shot (per disassembly of
+ * libsystem.a: hi_syserr_save_cmn_info_step1 / syserr_check_crc / hi_syserr_get).
+ * sig_s and sig_e are NOT required to be equal here (3861 checks sig_s == sig_e
+ * as part of its validation chain).
+ */
+#define CRASHINFO_SIG_S       0x43524231U  /* "CRB1" */
+#define CRASHINFO_SIG_E  0x31425243U  /* "1BRC" */
+#define CRASHINFO_VERSION     2
 #endif
 
 #if defined(USE_CMSIS_OS) && defined(__LITEOS__)
@@ -720,6 +752,44 @@ uint32_t read_from_flash(uint32_t flash_addr, uint8_t *read_buffer, uint32_t rea
     return uapi_sfc_reg_read(flash_addr, read_buffer, read_size);
 }
 
+/* CRC16-CCITT (x16+x12+x5+1, init 0), same as uapi_crc16; a bit-by-bit
+ * implementation avoids spending ROM on a lookup table */
+static uint16_t CrashinfoCrc16(uint16_t crc, const uint8_t *buf, uint32_t len)
+{
+    uint32_t i;
+    int32_t j;
+
+    if (buf == NULL) {
+        return crc;
+    }
+    for (i = 0; i < len; i++) {
+        crc ^= (uint16_t)(buf[i]) << 8;
+        for (j = 0; j < 8; j++) {
+            crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+/* Read the flash data region back in chunks for CRC, so the whole block
+ * never sits on the stack at once */
+static uint16_t CrashinfoFlashCrc(uint32_t flash_addr, uint32_t len)
+{
+    uint16_t crc = 0;
+    uint8_t buf[64];
+    uint32_t pos = 0;
+
+    while (pos < len) {
+        uint32_t chunk = (len - pos > sizeof(buf)) ? (uint32_t)sizeof(buf) : (len - pos);
+        if (uapi_sfc_reg_read(flash_addr + pos, buf, chunk) != ERRCODE_SUCC) {
+            break;
+        }
+        crc = CrashinfoCrc16(crc, buf, chunk);
+        pos += chunk;
+    }
+    return crc;
+}
+
 static inline bool crashinfo_flash_addr_get(uint32_t *flash_save_addr, uint32_t *flash_save_size)
 {
     partition_information_t info = {0};
@@ -789,10 +859,17 @@ static uint32_t crashinfo_taskinfo_get_size(const LosTaskCB *all_task_array)
         }
         save_size += sizeof(uint32_t);
         save_size += sizeof(uint32_t);
-        save_size += strlen(task_cb->taskName) + 1;
+        /* NULL taskName counts as an empty name, matching crashinfo_taskinfo_save */
+        save_size += strlen((task_cb->taskName != NULL) ? task_cb->taskName : "") + 1;
     }
     return save_size;
 }
+
+/* Sane upper bound for the task-info entry count read from flash: the writer
+ * caps at g_taskMaxNum (~36 on this build), so anything larger is dirty data
+ * and must not drive the traversal (each entry costs flash reads; a dirty
+ * count would spin the dump effectively forever). */
+#define CRASHINFO_TASKINFO_MAX_CNT 64U
 
 static uint32_t crashinfo_taskinfo_get_size_from_flash(uint32_t flash_save_offset)
 {
@@ -801,9 +878,19 @@ static uint32_t crashinfo_taskinfo_get_size_from_flash(uint32_t flash_save_offse
     uint32_t save_size = sizeof(uint32_t);
     uint32_t cnt = 0;
     uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)&cnt, sizeof(uint32_t));
+    if (cnt > CRASHINFO_TASKINFO_MAX_CNT) {
+        cnt = CRASHINFO_TASKINFO_MAX_CNT;
+    }
     for (loop = 0; loop < cnt; ++loop) {
         save_size += sizeof(uint32_t);
         uapi_sfc_reg_read(flash_save_offset + save_size, (uint8_t *)(uintptr_t)&task_name_len, sizeof(uint32_t));
+        /* Kernel LOS_TASK_NAMELEN is 32: valid name_len is <= 31. A larger
+         * value means dirty data - stop the traversal here instead of
+         * accumulating a bogus size (clamping would corrupt the offsets of
+         * any remaining valid entries). */
+        if (task_name_len >= 32) {
+            break;
+        }
         save_size += sizeof(uint32_t);
         save_size += task_name_len + 1;
     }
@@ -827,11 +914,16 @@ static void crashinfo_taskinfo_save(uint32_t flash_save_offset, const LosTaskCB 
         semid = (task_cb->taskSem != NULL) ? ((LosSemCB *)task_cb->taskSem)->semId : INVALID_SEM_ID;
         uapi_sfc_reg_write(save_offset, (uint8_t *)(uintptr_t)&semid, sizeof(uint32_t));
         save_offset += sizeof(uint32_t);
-        task_name_size[task_cb->taskId] = strlen(task_cb->taskName);
+        /* A NULL taskName degrades to an empty name instead of crashing the
+         * crash collector itself: this loop runs after the partition erase,
+         * so a crash here would also lose the old record. */
+        const char *task_name = (task_cb->taskName != NULL) ? task_cb->taskName : "";
+        uint32_t task_name_len = strlen(task_name);
+        task_name_size[task_cb->taskId] = task_name_len;
         uapi_sfc_reg_write(save_offset, (uint8_t *)(uintptr_t)&(task_name_size[task_cb->taskId]), sizeof(uint32_t));
         save_offset += sizeof(uint32_t);
-        uapi_sfc_reg_write(save_offset, (uint8_t *)(uintptr_t)(task_cb->taskName), strlen(task_cb->taskName) + 1);
-        save_offset += strlen(task_cb->taskName) + 1;
+        uapi_sfc_reg_write(save_offset, (uint8_t *)(uintptr_t)task_name, task_name_len + 1);
+        save_offset += task_name_len + 1;
         cnt++;
     }
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&cnt, sizeof(uint32_t));
@@ -844,15 +936,25 @@ static errcode_t crashinfo_size_check(uint32_t flash_save_size, uint32_t *crashi
     uint32_t cbarray_addr = 0;
     uint32_t cbarray_len = 0;
     char *task_name = OsCurTaskNameGetExt();
+    if (task_name == NULL) {
+        task_name = ""; /* NULL name degrades to empty instead of crashing the collector */
+    }
     OsTaskWaterLineArrayGet(&waterline_addr, &waterline_len);
     OsTaskCBArrayGet(&cbarray_addr, &cbarray_len);
     uint32_t task_info_size = crashinfo_taskinfo_get_size((LosTaskCB *)cbarray_addr);
-    uint32_t need_space = sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) * CRASHINFO_GROUP_CNT +
+    uint32_t mem_status_size = CRASHINFO_MEM_STATUS_WORDS * sizeof(uint32_t);
+    /* fixed header overhead: magic + version + group_cnt + data_len + group_size[] */
+    uint32_t header_size = sizeof(uint32_t) * 4 + sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
+    /* data tail: crc16 + sig_e */
+    uint32_t crc_tail_size = sizeof(uint16_t) + sizeof(uint32_t);
+    /* v2: the full LosTaskCB array is no longer stored - only a slim block
+     * |4B taskId|108B faulting-task CB| - so the record fits the 4KB
+     * partition with the complete scene (no cbarray trimming anymore). */
+    uint32_t slim_block_size = sizeof(uint32_t) + sizeof(LosTaskCB);
+    uint32_t need_space = header_size + crc_tail_size +
         sizeof(uint32_t) + strlen(task_name) + 1 + sizeof(g_excInfo) + sizeof(exc_context_t) + STACK_SAVE_SIZE +
-        waterline_len + task_info_size + sizeof(uint32_t) + cbarray_len;
-    *left_size = flash_save_size - (sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) * CRASHINFO_GROUP_CNT +
-        sizeof(uint32_t) + strlen(task_name) + 1 + sizeof(g_excInfo) + sizeof(exc_context_t) + STACK_SAVE_SIZE +
-        waterline_len + task_info_size + sizeof(uint32_t));
+        waterline_len + task_info_size + sizeof(uint32_t) + slim_block_size + mem_status_size;
+    *left_size = flash_save_size - need_space;
     if (need_space > flash_save_size) {
         PRINT("No Space to Save the whole Crash Info\r\n");
         return ERRCODE_FAIL;
@@ -866,7 +968,88 @@ static errcode_t crashinfo_size_check(uint32_t flash_save_size, uint32_t *crashi
     crashinfo_group_size[crashinfo_group_index++] = task_info_size;
     crashinfo_group_size[crashinfo_group_index++] = cbarray_len;
     crashinfo_group_size[crashinfo_group_index++] = sizeof(LosTaskCB);
+    crashinfo_group_size[crashinfo_group_index++] = mem_status_size;
     return ERRCODE_SUCC;
+}
+
+/*
+ * Bounded safe walk of the LiteOS bestfit heap, used instead of
+ * LOS_MemInfoGet() in exception context: the kernel walk trusts the free
+ * list blindly, and on heap-corruption crashes (the very scenario that
+ * brings us here) it can run into a fault or an endless loop and lose the
+ * already-captured scene.
+ *
+ * Layout for this build (rv32, los_memory.c bestfit; MEM_TASK_STAT /
+ * MUL_POOL / HEAD_BACKUP / LEAKCHECK off, kernel-internal SLAB on):
+ *   pool header: {pool(4), poolSize(4)} + slab control header = 76B
+ *   multi-dlnk head: 208B, first node = pool + 284
+ *   node: 16B (freeList 8 + preNode 4 + sizeAndFlag 4)
+ *   end sentinel: pool + poolSize - 16 (16B, used) - the kernel walk
+ *   counts it too, so we do the same to keep the numbers identical
+ * Every step is bounds-checked and the walk is step-limited; any
+ * inconsistency bails with all-zero stats so the remaining scene still
+ * saves intact.
+ */
+#define CRASHINFO_MEM_WALK_MAX_STEPS 200000U
+#define CRASHINFO_MEM_POOL_MAX_BYTES 0x100000U /* sane RAM bound, clamps a stomped header */
+#define CRASHINFO_MEM_NODE_SIZE      16U
+#define CRASHINFO_MEM_SIZE_MASK      0xC0000000U
+#define CRASHINFO_MEM_USED_FLAG      0x80000000U
+
+static bool CrashinfoMemStatsBounded(uint8_t *pool, uint32_t *stats)
+{
+    uint32_t hdr_size = *(volatile uint32_t *)(pool + 4);
+    if ((hdr_size == 0) || (hdr_size > CRASHINFO_MEM_POOL_MAX_BYTES)) {
+        return false;
+    }
+    uint8_t *first = pool + 284;
+    uint8_t *end = pool + hdr_size - CRASHINFO_MEM_NODE_SIZE;
+    /* node layout: freeList union(8) + preNode(4) + sizeAndFlag(4) = 16B */
+    if (first >= end) {
+        return false;
+    }
+    uint32_t used_size = 0, free_size = 0, used_nodes = 0, free_nodes = 0, max_free = 0;
+    uint8_t *node = first;
+    for (uint32_t step = 0; step < CRASHINFO_MEM_WALK_MAX_STEPS; step++) {
+        if (((UINTPTR)node < (UINTPTR)first) || ((UINTPTR)node >= (UINTPTR)end)) {
+            return false;
+        }
+        uint32_t size_and_flag = *(volatile uint32_t *)(node + 12);
+        uint32_t size = size_and_flag & ~CRASHINFO_MEM_SIZE_MASK;
+        if ((size < CRASHINFO_MEM_NODE_SIZE) || (size > hdr_size)) {
+            return false;
+        }
+        uint8_t *next = node + size;
+        if (next > end) {
+            return false;
+        }
+        if ((size_and_flag & CRASHINFO_MEM_USED_FLAG) != 0) {
+            used_size += size;
+            used_nodes++;
+        } else {
+            free_size += size;
+            free_nodes++;
+            if (size > max_free) {
+                max_free = size;
+            }
+        }
+        if (next == end) {
+            /* the end sentinel (NODE_SIZE, used) is counted by the kernel's
+             * walk too (its loop runs while end >= node) - match that so the
+             * numbers are bit-identical with LOS_MemInfoGet. */
+            used_size += CRASHINFO_MEM_NODE_SIZE;
+            used_nodes++;
+            stats[0] = used_size;
+            stats[1] = free_size;
+            stats[2] = max_free;
+            stats[3] = used_nodes;
+            stats[4] = free_nodes;
+            stats[5] = 0; /* usage water line: kernel MEM_TASK_STAT off in this build */
+            return true;
+        }
+        node = next;
+    }
+    return false; /* step limit hit: looped or torn list */
 }
 
 void crashinfo_save(exc_context_t *exc_buf_addr)
@@ -880,13 +1063,17 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
         return;
     }
     char *task_name = OsCurTaskNameGetExt();
+    if (task_name == NULL) {
+        task_name = ""; /* NULL name degrades to empty instead of crashing the collector */
+    }
     uint32_t waterline_addr = 0, waterline_len = 0, cbarray_addr = 0, cbarray_len = 0;
     uint32_t task_name_len = strlen(task_name);
 
     OsTaskWaterLineArrayGet(&waterline_addr, &waterline_len);
     OsTaskCBArrayGet(&cbarray_addr, &cbarray_len);
     if (crashinfo_size_check(flash_save_size, crashinfo_group_size, &left_size) != ERRCODE_SUCC) {
-        cbarray_len = left_size / sizeof(LosTaskCB) * sizeof(LosTaskCB);
+        PRINT("No Space to Save the whole Crash Info\r\n");
+        return;
     }
     uint32_t task_num = cbarray_len / sizeof(LosTaskCB);
     uint32_t task_info_size = crashinfo_taskinfo_get_size((LosTaskCB *)cbarray_addr);
@@ -896,12 +1083,28 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
         PRINT("Erase Flash Failed\r\n");
         return;
     }
-    flash_save_offset += sizeof(uint32_t);
+    /*
+     * header: |magic|version|group_cnt|group_size[]|data_len|.
+     * magic and data_len are skipped here (left erased at 0xFF); their real
+     * values are written at the end of the save flow. NOR flash programs
+     * only 1->0, so pre-writing 0 and overwriting it afterwards would read
+     * back as 0 forever (the actual symptom observed with this bug:
+     * w[0]=0, w[13]=0, remaining data intact).
+     */
+    uint32_t sig_s = CRASHINFO_SIG_S;
+    uint32_t version = CRASHINFO_VERSION;
+    flash_save_offset += sizeof(sig_s); /* magic word: placeholder skip, written last */
+    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&version, sizeof(version));
+    flash_save_offset += sizeof(version);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&crashinfo_group_cnt, sizeof(uint32_t));
     flash_save_offset += sizeof(uint32_t);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&crashinfo_group_size, sizeof(uint32_t) *
         CRASHINFO_GROUP_CNT);
     flash_save_offset += sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
+    uint32_t data_len_offset = flash_save_offset;
+    uint32_t data_len;
+    flash_save_offset += sizeof(uint32_t); /* data_len word: placeholder skip, backfilled last */
+    uint32_t data_start = flash_save_offset;   /* data-region start (absolute flash address) */
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&task_name_len, sizeof(uint32_t));
     flash_save_offset += sizeof(uint32_t);
     uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)task_name, task_name_len + 1);
@@ -920,8 +1123,47 @@ void crashinfo_save(exc_context_t *exc_buf_addr)
     flash_save_offset += waterline_len;
     crashinfo_taskinfo_save(flash_save_offset, (const LosTaskCB *)cbarray_addr);
     flash_save_offset += task_info_size;
-    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)cbarray_addr, cbarray_len);
-    uapi_sfc_reg_write(flash_save_addr, (uint8_t *)(uintptr_t)&g_crashinfo_flag, sizeof(uint32_t));
+    /* v2 slim task block: |4B taskId|108B faulting-task CB| - the parser
+     * only needs the faulting task's fields, and this fits the 4KB
+     * partition with the full scene. For interrupt-phase crashes thrdPid
+     * is an irq number (not a task id), so the block carries an invalid id
+     * (0xFFFFFFFF) and no CB - the parser skips it gracefully. The full CB
+     * array byte length stays in group_size[6] so the parser can locate
+     * the mem snapshot that follows. */
+    uint32_t slim_id = 0xFFFFFFFFU;
+    if (g_excInfo.phase == 1 && g_excInfo.thrdPid < task_num) {
+        slim_id = g_excInfo.thrdPid;
+    }
+    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&slim_id, sizeof(slim_id));
+    flash_save_offset += sizeof(slim_id);
+    if (slim_id != 0xFFFFFFFFU) {
+        LosTaskCB *slim_cb = &((LosTaskCB *)(uintptr_t)cbarray_addr)[slim_id];
+        uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)slim_cb, sizeof(LosTaskCB));
+        flash_save_offset += sizeof(LosTaskCB);
+    }
+    /* crash-time memory-pool snapshot: placed last, before the flag; filled
+     * with 0 on capture failure so the already-saved scene stays intact.
+     * Stats come from the bounded walk above - LOS_MemInfoGet() is not
+     * called in exception context (unbounded free-list walk, unsafe on
+     * heap-corruption crashes). */
+    {
+        uint32_t mem_status[CRASHINFO_MEM_STATUS_WORDS] = {0};
+        (void)CrashinfoMemStatsBounded(m_aucSysMem0, mem_status);
+        uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)mem_status, sizeof(mem_status));
+        flash_save_offset += sizeof(mem_status);
+    }
+    /* data-region end: compute the length, write CRC + tail flag, then
+     * backfill data_len and magic */
+    data_len = flash_save_offset - data_start;
+    uint16_t crc = CrashinfoFlashCrc(data_start, data_len);
+    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&crc, sizeof(crc));
+    flash_save_offset += sizeof(crc);
+    uint32_t tail_magic = CRASHINFO_SIG_E;
+    uapi_sfc_reg_write(flash_save_offset, (uint8_t *)(uintptr_t)&tail_magic, sizeof(tail_magic));
+    flash_save_offset += sizeof(tail_magic);
+    uapi_sfc_reg_write(data_len_offset, (uint8_t *)(uintptr_t)&data_len, sizeof(data_len));
+    sig_s = CRASHINFO_SIG_S;
+    uapi_sfc_reg_write(flash_save_addr, (uint8_t *)(uintptr_t)&sig_s, sizeof(sig_s));
 }
 
 bool crashinfo_status_get(void)
@@ -933,9 +1175,9 @@ bool crashinfo_status_get(void)
         PRINT("No Space to Save Crash Info\r\n");
         return false;
     }
-    uint32_t save_flag = 0;
-    uapi_sfc_reg_read(flash_save_addr, (uint8_t *)(uintptr_t)&save_flag, sizeof(uint32_t));
-    if (save_flag == g_crashinfo_flag) {
+    uint32_t sig_s = 0;
+    uapi_sfc_reg_read(flash_save_addr, (uint8_t *)(uintptr_t)&sig_s, sizeof(uint32_t));
+    if (sig_s == CRASHINFO_SIG_S) {
         return true;
     }
     return false;
@@ -949,8 +1191,8 @@ void crashinfo_clr(void)
         PRINT("No Space to Save Crash Info\r\n");
         return;
     }
-    uint32_t save_flag = 0;
-    uapi_sfc_reg_write(flash_save_addr, (uint8_t *)(uintptr_t)&save_flag, sizeof(uint32_t));
+    uint32_t sig_s = 0;
+    uapi_sfc_reg_write(flash_save_addr, (uint8_t *)(uintptr_t)&sig_s, sizeof(uint32_t));
 }
 
 void crashinfo_dump(void)
@@ -961,10 +1203,10 @@ void crashinfo_dump(void)
         PRINT("No Space to Save Crash Info\r\n");
         return;
     }
-    uint32_t save_flag = 0;
+    uint32_t sig_s = 0;
     uint32_t flash_save_offset = flash_save_addr;
-    uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)&save_flag, sizeof(uint32_t));
-    if (save_flag != g_crashinfo_flag) {
+    uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)&sig_s, sizeof(uint32_t));
+    if (sig_s != CRASHINFO_SIG_S) {
         PRINT("Crash info nil\r\n");
         return;
     }
@@ -975,19 +1217,32 @@ void crashinfo_dump(void)
     OsTaskWaterLineArrayGet(&waterline_addr, &waterline_len);
     OsTaskCBArrayGet(&cbarray_addr, &cbarray_len);
     PRINT("--------------Last Crash info dump--------------\r\n");
-    flash_save_offset += sizeof(uint32_t);
-    flash_save_offset += sizeof(uint32_t);
-    flash_save_offset += sizeof(uint32_t) * CRASHINFO_GROUP_CNT;
+    flash_save_offset += sizeof(uint32_t);   /* magic */
+    flash_save_offset += sizeof(uint32_t);   /* version */
+    flash_save_offset += sizeof(uint32_t);   /* group_cnt */
+    flash_save_offset += sizeof(uint32_t) * CRASHINFO_GROUP_CNT;   /* group_size[] */
+    flash_save_offset += sizeof(uint32_t);   /* data_len */
 
     uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)&task_name_len, sizeof(uint32_t));
+    /* task_name is a TASK_NAME_MAX(23) stack buffer; a dirty flash record can
+     * carry any name length, so clamp it: (len+1) must fit the buffer. */
+    if (task_name_len >= TASK_NAME_MAX) {
+        task_name_len = TASK_NAME_MAX - 1;
+    }
     flash_save_offset += sizeof(uint32_t);
     uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)task_name, task_name_len + 1);
     flash_save_offset += task_name_len + 1;
 
     ExcInfo exc_info = {0};
     uapi_sfc_reg_read(flash_save_offset, (uint8_t *)(uintptr_t)&exc_info, sizeof(ExcInfo));
+    /* exc_info comes from flash: phase can be dirty, so clamp the stage
+     * lookup instead of indexing g_exc_occur_stage out of bounds. */
+    const char *stage = (exc_info.phase <
+        (sizeof(g_exc_occur_stage) / sizeof(g_exc_occur_stage[0])))
+        ? g_exc_occur_stage[exc_info.phase] : "Unknown";
+
     PRINT("task:%s\n""thrdPid:0x%x\n""type:0x%x\n""nestCnt:%u\n""phase:%s\n",
-        task_name, exc_info.thrdPid, exc_info.type, exc_info.nestCnt, g_exc_occur_stage[exc_info.phase]);
+        task_name, exc_info.thrdPid, exc_info.type, exc_info.nestCnt, stage);
     flash_save_offset += sizeof(ExcInfo);
 
     exc_context_t exc_context_buffer = {0};
