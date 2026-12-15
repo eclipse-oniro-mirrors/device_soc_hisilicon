@@ -16,7 +16,7 @@ set(COMPONENT_LIST
         "broadcast" "hal_file_static"   "init_log"  "native_file" "udidcomm"
         "cjson_static" "hal_sys_param" "hichainsdk" "hota" "init_utils"  "param_client_lite"
         "hiview_lite_static" "hal_sysparam" "hievent_lite_static" "huks_3.0_sdk"   "samgr" "blackbox_lite" "hal_iothardware" "wifiservice"
-        "hidumper_mini" "ble_lite"  "sle_lite" "product") 
+        "hidumper_mini" "ble_lite"  "sle_lite" "at_core" "product") 
 endif()
 
 
