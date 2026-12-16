@@ -59,9 +59,15 @@ if(${SMALLER})
     )
 endif()
 
+# hdc_lite UART0 takeover switch: when the nearlink product patch is
+# enabled (GN arg enable_product_config_patch=true -> this env var),
+# AT_COMMAND is withheld so main.c compiles without the SDK AT engine.
+# Default (env unset) keeps the stock SDK AT behavior.
+if(NOT $ENV{ENABLE_PRODUCT_CONFIG_PATCH})
 set(PUBLIC_DEFINES
     AT_COMMAND
 )
+endif()
 
 # use this when you want to add ccflags like -include xxx
 set(COMPONENT_PUBLIC_CCFLAGS
