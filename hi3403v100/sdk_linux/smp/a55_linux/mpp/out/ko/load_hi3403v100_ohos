@@ -164,7 +164,13 @@ function insert_ko()
         insert_fb
     fi
 
-    insert_ws73
+    # Temporarily disable WS73 (WiFi/BT/SLE) module loading on Hi3403 LTS:
+    # wifi_soc.ko triggers "kernel BUG at net/core/dev.c:10175" during boot
+    # and makes the board unbootable (serial console dead; physical power
+    # cycle is required). This restores the board's basic boot capability;
+    # non-wireless functions are not affected.
+    # TODO: restore this call once the wifi_soc driver bug is fixed on LTS.
+    # insert_ws73
 }
 
 function remove_ko()
