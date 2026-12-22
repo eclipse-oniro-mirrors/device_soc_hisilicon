@@ -13,11 +13,6 @@
 
 import("//build/lite/config/component/lite_component.gni")
 import("//test/xts/tools/lite/hctest/hctest_opt_args.gni")
-# enable_product_config_patch is declared in the shared
-# //developtools/hdc/src/hdc_lite/src/hdc_lite_args.gni (single
-# canonical declaration; this file must import it because the AT^HDC_
-# LITE coexistence sources in the hdc_lite component read it too).
-import("//developtools/hdc/src/hdc_lite/src/hdc_lite_args.gni")
 
 declare_args() {
   build_ws63_sdk_open = false
@@ -26,7 +21,7 @@ declare_args() {
   build_ws63_mode = "normal"
 }
 
-build_env = "BUILD_WS63_MODE=${build_ws63_mode} ENABLE_PRODUCT_CONFIG_PATCH=${enable_product_config_patch}"
+build_env = "BUILD_WS63_MODE=${build_ws63_mode}"
 if (build_xts) {
   build_env += " BUILD_XTS=1"
 }

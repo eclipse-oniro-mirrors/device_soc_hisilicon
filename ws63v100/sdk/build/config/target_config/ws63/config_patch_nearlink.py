@@ -14,17 +14,10 @@
 
 # Nearlink (nearlink_dk_3863) product patch. This file is copied over the
 # SDK's config_patch_nearlink.py by the build, so it is the single place
-# where the product shaping happens. Two duties, decoupled on purpose:
-#   1. Always: trim the WiFi access stack and the dedicated AT command
-#      sets, and link the product archive, so the firmware stays small in
-#      both forms.
-#   2. Only when ENABLE_PRODUCT_CONFIG_PATCH=true (the explicit
-#      pure-takeover build): remove AT_COMMAND so main.c does not start
-#      the SDK AT engine. With the switch omitted the engine stays
-#      compiled in, hdc_lite boots in standby, and AT^HDC_LITE=1|0
-#      switches engines at runtime.
-
-import os
+# where the product shaping happens: trim the WiFi access stack and the
+# dedicated AT command sets, and link the product archive, so the firmware
+# stays small. The SDK AT engine is always compiled in; hdc_lite starts in
+# standby and AT^HDC_LITE=1|0 switches engines at runtime.
 
 # Removed from ws63-liteos-app: WiFi access stack and the WiFi/radar/plt AT
 # command sets. CONFIG_AT_SUPPORT_PLT is turned off in the product menuconfig
@@ -68,10 +61,3 @@ def patch_target(target):
         print("  [nearlink patch] removed MBEDTLS_HARDEN_OPEN from ws63-liteos-app")
     if "LWIP_ENABLE_BASIC_SHELL_CMD" not in defines:
         defines.append("LWIP_ENABLE_BASIC_SHELL_CMD=0")
-
-    # SDK AT engine removal: only the explicit pure-takeover build.
-    if os.getenv("ENABLE_PRODUCT_CONFIG_PATCH") == "true":
-        if "AT_COMMAND" in app["defines"]:
-            app["defines"].remove("AT_COMMAND")
-            print("  [nearlink patch] removed AT_COMMAND from ws63-liteos-app"
-                  " (pure takeover)")
