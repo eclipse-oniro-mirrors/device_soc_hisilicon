@@ -96,9 +96,12 @@ static uint16_t at_cmd_get_name_length(const char* str)
     uint16_t len = 0;
     const char* ch = str;
 
+    /* '_' allowed in command names (e.g. AT^HDC_LITE from the hdc_lite
+     * coexistence bridge); other symbols still terminate the name. */
     while ((*ch >= 'A' && *ch <= 'Z') ||
            (*ch >= 'a' && *ch <= 'z') ||
-           (*ch >= '0' && *ch <= '9')) {
+           (*ch >= '0' && *ch <= '9') ||
+           (*ch == '_')) {
         len++;
         ch++;
     }
@@ -157,7 +160,7 @@ static errcode_t at_cmd_entry_name_check(const char *name)
     }
 
     for (uint16_t index = 0; index < name_len; index++) {
-        if (name[index] < 'A' || name[index] > 'Z') {
+        if ((name[index] < 'A' || name[index] > 'Z') && name[index] != '_') {
             return ERRCODE_AT_CMD_TABLE_PARA_ERROR;
         }
     }
