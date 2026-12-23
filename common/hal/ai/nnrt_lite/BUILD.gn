@@ -1,0 +1,179 @@
+# Copyright (c) 2026 Huawei Device Co., Ltd.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import("//build/ohos.gni")
+
+# Shared NNRT/Media framework and provider. This is an independent vendor
+# part; product BUILD files only keep their own launcher wiring, while the
+# per-SoC executor and SDK paths are selected below.
+PART = "nnrt_lite"
+SUBSYS = "nnrt_lite"
+
+if (defined(ohos_lite) && board_name == "hispark_aifly") {
+  SDK_LINUX_PATH = "//device/soc/hisilicon/hi3403v100"
+  SDK_SVP_OUT = "$SDK_LINUX_PATH/sdk_linux/smp/a55_linux/mpp/out"
+  SDK_OUT_LIB = rebase_path("$SDK_SVP_OUT/lib/svp_npu", ".")
+  NNRT_MEDIA_INCLUDE_DIRS = [
+    "$SDK_SVP_OUT/include",
+    "$SDK_SVP_OUT/include/svp_npu",
+  ]
+  NNRT_MEDIA_DEFINES = [ "NNRT_PLATFORM_HI3403V100" ]
+  NNRT_MEDIA_SOURCES = [
+    "media_inference/src/inference_server.cpp",
+    "media_inference/src/media_inference_service.cpp",
+    "platform/hi3403v100/svp_acl_executor.cpp",
+  ]
+  NNRT_MEDIA_LIBS = [ "svp_acl" ]
+} else {
+  SDK_LINUX_PATH = "//device/soc/hisilicon/hi3516dv300/sdk_linux"
+  SDK_SAMPLE_COMMON = "$SDK_LINUX_PATH/sample/platform/svp/common"
+  SDK_PLATFORM_COMMON = "$SDK_LINUX_PATH/sample/platform/common"
+  SDK_OUT_LIB = rebase_path("$SDK_LINUX_PATH/out/lib", ".")
+  NNRT_MEDIA_INCLUDE_DIRS = [
+    "$SDK_LINUX_PATH/include",
+    "$SDK_SAMPLE_COMMON",
+    "$SDK_PLATFORM_COMMON",
+  ]
+  NNRT_MEDIA_DEFINES = []
+  NNRT_MEDIA_SOURCES = [
+    "media_inference/src/inference_server.cpp",
+    "media_inference/src/media_inference_service.cpp",
+    "platform/hi3516dv300/nnie_executor.cpp",
+    "platform/hi3516dv300/nnie_proc_compat.c",
+    "$SDK_SAMPLE_COMMON/sample_comm_nnie.c",
+    "$SDK_SAMPLE_COMMON/sample_comm_svp.c",
+  ]
+  NNRT_MEDIA_LIBS = [
+    "mpi",
+    "nnie",
+    "hi_osal",
+    "upvqe",
+    "dnvqe",
+    "VoiceEngine",
+    "hi_irq",
+    "sdk",
+    "hi3516cv500_base",
+    "hi3516cv500_sys",
+    "hi3516cv500_chnl",
+    "hi3516cv500_rgn",
+    "hi3516cv500_gdc",
+    "hi3516cv500_vgs",
+    "hi3516cv500_dis",
+    "hi3516cv500_vi",
+    "hi3516cv500_isp",
+    "hi3516cv500_vpss",
+    "hi3516cv500_vo",
+    "hi3516cv500_vedu",
+    "hi3516cv500_rc",
+    "hi3516cv500_venc",
+    "hi3516cv500_h264e",
+    "hi3516cv500_h265e",
+    "hi3516cv500_jpege",
+    "hi3516cv500_jpegd",
+    "hi3516cv500_vfmw",
+    "hi3516cv500_vdec",
+    "hi3516cv500_ive",
+    "hi3516cv500_nnie",
+    "hi3516cv500_aio",
+    "hi3516cv500_ai",
+    "hi3516cv500_ao",
+    "hi3516cv500_aenc",
+    "hi3516cv500_adec",
+    "hi3516cv500_acodec",
+    "hi_sensor_i2c",
+  ]
+}
+
+config("nnrt_lite_provider_config") {
+  include_dirs = [
+    "inference_common/include",
+    "nnrt_service/include",
+    "//third_party/bounds_checking_function/include",
+  ]
+
+  cflags = [ "-Wno-unused-parameter" ]
+  cflags_cc = [ "-std=c++17" ]
+}
+
+config("nnrt_lite_media_config") {
+  include_dirs = [
+    "inference_common/include",
+    "media_inference/include",
+    "//third_party/bounds_checking_function/include",
+  ]
+  include_dirs += NNRT_MEDIA_INCLUDE_DIRS
+  if (defined(ohos_lite) && board_name == "hispark_aifly") {
+    include_dirs += [ "platform/hi3403v100" ]
+  } else {
+    include_dirs += [ "platform/hi3516dv300" ]
+  }
+
+  cflags = [ "-Wno-unused-parameter" ]
+  cflags_cc = [ "-std=c++17" ]
+  defines = [
+    "__LINUX__",
+    "OHOS_LITE",
+  ]
+  defines += NNRT_MEDIA_DEFINES
+}
+
+# L1 NNRt V2.1 provider. Runs in the caller process and contains no vendor SDK:
+# model blobs and tensor buffers go to the Media inference service over the
+# private AF_UNIX channel.
+ohos_shared_library("nnrt_device_service") {
+  output_name = "nnrt_device_service_2.1"
+  output_extension = "z.so"
+
+  sources = [
+    "nnrt_service/src/inference_client.cpp",
+    "nnrt_service/src/nnrt_device_service.cpp",
+    "nnrt_service/src/prepared_model_service.cpp",
+  ]
+
+  external_deps = [
+    "drivers_interface_nnrt_lite:nnrt_idl_headers",
+    "hdf_core:libhdi_base",
+  ]
+
+  public_configs = [ ":nnrt_lite_provider_config" ]
+  configs = [ ":nnrt_lite_provider_config" ]
+
+  install_images = [ system_base_dir ]
+  part_name = PART
+  subsystem_name = SUBSYS
+}
+
+# Media-process inference endpoint, preloaded by the product launcher. The SDK
+# closure is already present in the image for Media; linking the same libs keeps
+# the service self-contained.
+ohos_shared_library("media_inference_service") {
+  output_name = "media_inference_service"
+
+  sources = NNRT_MEDIA_SOURCES
+  libs = NNRT_MEDIA_LIBS
+  lib_dirs = [ "$SDK_OUT_LIB" ]
+
+  public_configs = [ ":nnrt_lite_media_config" ]
+  configs = [ ":nnrt_lite_media_config" ]
+
+  install_images = [ system_base_dir ]
+  part_name = PART
+  subsystem_name = SUBSYS
+}
+
+group("nnrt_lite") {
+  deps = [
+    ":media_inference_service",
+    ":nnrt_device_service",
+  ]
+}
