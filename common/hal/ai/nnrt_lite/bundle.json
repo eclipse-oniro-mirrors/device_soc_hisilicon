@@ -1,0 +1,38 @@
+{
+  "name": "@ohos/nnrt_lite",
+  "description": "Shared NNRT/Media inference provider and transport framework.",
+  "version": "3.2",
+  "license": "Apache License 2.0",
+  "publishAs": "code-segment",
+  "segment": {
+    "destPath": "device/soc/hisilicon/common/hal/ai/nnrt_lite"
+  },
+  "dirs": {},
+  "scripts": {},
+  "component": {
+    "name": "nnrt_lite",
+    "subsystem": "nnrt_lite",
+    "syscap": [],
+    "features": [],
+    "adapted_system_type": [
+      "small"
+    ],
+    "rom": "",
+    "ram": "",
+    "deps": {
+      "components": [
+        "drivers_interface_nnrt_lite",
+        "hdf_core"
+      ],
+      "third_party": []
+    },
+    "build": {
+      "sub_component": [
+        "//device/soc/hisilicon/common/hal/ai/nnrt_lite:media_inference_service",
+        "//device/soc/hisilicon/common/hal/ai/nnrt_lite:nnrt_device_service"
+      ],
+      "inner_kits": [],
+      "test": []
+    }
+  }
+}
