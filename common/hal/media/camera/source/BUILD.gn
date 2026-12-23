@@ -43,6 +43,7 @@ if (board_name == "hispark_taurus" || board_name == "hispark_aries") {
     if (board_name == "hispark_aifly" || board_name == "hispark_aiflylite") {
       ldflags += [ "-lmpp_isp" ]
       ldflags += [ "-lmpp_codec" ]
+      ldflags += [ "-lot_jpege" ]
       ldflags += [ "-lmpp_audio" ]
     }
 

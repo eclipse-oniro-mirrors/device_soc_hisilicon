@@ -24,6 +24,8 @@
 #include "ss_mpi_isp.h"
 #include "ot_common_awb.h"
 #include "ss_mpi_awb.h"
+#include "ot_jpege_mod_init.h"
+#include "ot_jpegd_mod_init.h"
 
 #ifdef KERNEL_USER_MODE
 #include "sdk.h"
@@ -296,12 +298,21 @@ static td_s32 business_mod_init()
         HAL_LOGE("H265e init error.\n");
     }
 
+    ret = ot_jpege_mod_init();
+    if (ret != 0) {
+        HAL_LOGE("jpege init error.\n");
+    }
     return ret;
 }
 
 static td_s32 business_mod_init1()
 {
     td_s32 ret;
+
+    ret = ot_jpegd_mod_init();
+    if (ret != 0) {
+        HAL_LOGE("jpegd init error.\n");
+    }
 
     ret = ot_vfmw_mod_init(32); /* 32 */
     if (ret != 0) {
@@ -366,6 +377,8 @@ td_void SDK_exit(void)
     AUDIO_exit();
     ot_vdec_mod_exit();
     ot_vfmw_mod_exit();
+    ot_jpegd_mod_exit();
+    ot_jpege_mod_exit();
     ot_h265e_mod_exit();
     ot_h264e_mod_exit();
     ot_venc_mod_exit();
