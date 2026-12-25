@@ -19,10 +19,9 @@ declare_args() {
   enable_hos_vendor_wifiiot_xts = false
   enable_oh_device_lite_auth = true
   build_ws63_mode = "normal"
-  enable_product_config_patch = false
 }
 
-build_env = "BUILD_WS63_MODE=${build_ws63_mode} ENABLE_PRODUCT_CONFIG_PATCH=${enable_product_config_patch}"
+build_env = "BUILD_WS63_MODE=${build_ws63_mode}"
 if (build_xts) {
   build_env += " BUILD_XTS=1"
 }
